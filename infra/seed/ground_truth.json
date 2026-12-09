@@ -1,0 +1,25 @@
+{
+  "seed": 42,
+  "period": {
+    "start": "2025-01-01",
+    "end": "2026-06-30"
+  },
+  "revenue_dip": {
+    "month": "2026-03",
+    "order_rate_multiplier": 0.5
+  },
+  "growth_region": {
+    "name": "West",
+    "region_id": 4,
+    "monthly_growth": 1.03
+  },
+  "lapsed_customers": {
+    "count": 201,
+    "last_order_cutoff": "2025-10-01"
+  },
+  "region_ambiguity": "orders.region_id is the sales region. customers.region_id is the home region and is generated independently of orders.",
+  "cancelled_trap": {
+    "status": "cancelled",
+    "has_payment": false
+  }
+}

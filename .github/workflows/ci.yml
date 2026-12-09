@@ -1,0 +1,32 @@
+name: ci
+
+on: [push, pull_request]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: querylens
+          POSTGRES_PASSWORD: querylens
+          POSTGRES_DB: sample_business
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U querylens -d sample_business"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      QUERYLENS_SAMPLE_DSN: postgresql://querylens:querylens@localhost:5433/sample_business
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uv sync
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - name: Apply schema
+        run: PGPASSWORD=querylens psql -h localhost -p 5433 -U querylens -d sample_business -f infra/docker/init/01_schema.sql
+      - run: uv run pytest
