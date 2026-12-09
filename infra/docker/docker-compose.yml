@@ -1,0 +1,21 @@
+services:
+  postgres:
+    image: postgres:16
+    container_name: querylens-sample-db
+    environment:
+      POSTGRES_USER: querylens
+      POSTGRES_PASSWORD: querylens
+      POSTGRES_DB: sample_business
+    ports:
+      - "5433:5432"
+    volumes:
+      - sample_pgdata:/var/lib/postgresql/data
+      - ./init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U querylens -d sample_business"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  sample_pgdata:
