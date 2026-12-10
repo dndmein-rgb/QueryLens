@@ -8,6 +8,7 @@ normalized SQL and the tables and functions it uses, or raises
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import LiteralString, cast
 
 import sqlglot
 from sqlglot import exp
@@ -59,7 +60,7 @@ class ValidatedQuery:
         functions: Function names the query calls.
     """
 
-    sql: str
+    sql: LiteralString
     tables: frozenset[str]
     functions: frozenset[str]
 
@@ -149,8 +150,11 @@ def validate(sql_text: str, policy: Policy | None = None) -> ValidatedQuery:
             )
         functions.add(name)
 
+    # The single trust boundary. `tree.sql()` returns a runtime str, but every
+    # rule above has passed, and the only way to obtain a ValidatedQuery is
+    # through this function. That is the proof behind the cast.
     return ValidatedQuery(
-        sql=tree.sql(dialect=DIALECT),
+        sql=cast(LiteralString, tree.sql(dialect=DIALECT)),
         tables=frozenset(tables),
         functions=frozenset(functions),
     )
