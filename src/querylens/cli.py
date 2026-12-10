@@ -1,0 +1,129 @@
+"""Command-line entry point: ``querylens ask`` and ``querylens eval``."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+
+from querylens.app import make_graph
+from querylens.config import Settings, load_settings
+from querylens.llm import LLMError, build_llm
+from querylens.pipeline.graph import Answer, answer
+
+MAX_PRINTED_ROWS = 20
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Parse arguments and dispatch to a subcommand.
+
+    Args:
+        argv: Arguments without the program name. Defaults to ``sys.argv[1:]``.
+
+    Returns:
+        A process exit code: 0 on success, 1 on a failed question or a
+        configuration error.
+    """
+    parser = argparse.ArgumentParser(prog="querylens")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    ask = sub.add_parser("ask", help="answer one question")
+    ask.add_argument("question")
+    ask.add_argument("--db", default="sample", help="database id from settings")
+
+    evaluate = sub.add_parser("eval", help="run the gold-set evaluation")
+    evaluate.add_argument("--gold", type=Path, default=Path("evals/gold/phase1.jsonl"))
+
+    args = parser.parse_args(argv)
+
+    try:
+        settings = load_settings()
+        if args.command == "ask":
+            return _ask(settings, args.question, args.db)
+        return _eval(settings, args.gold)
+    except (LLMError, ValueError) as exc:
+        # Configuration problems get a one-line message, not a traceback.
+        print(f"configuration error: {exc}", file=sys.stderr)
+        return 1
+
+
+def _ask(settings: Settings, question: str, db: str) -> int:
+    """Answer a question against one database and print the result.
+
+    Args:
+        settings: Runtime settings.
+        question: The natural-language question.
+        db: A database id from ``settings.databases``.
+
+    Returns:
+        0 if the question succeeded, 1 otherwise.
+    """
+    if db not in settings.databases:
+        known = ", ".join(settings.databases)
+        print(f"unknown database {db!r}; known: {known}", file=sys.stderr)
+        return 1
+    graph = make_graph(
+        dsn=settings.databases[db],
+        llm=build_llm(settings.provider, settings.model),
+        policy=settings.policy,
+        sample_allowlist=settings.sample_allowlist,
+    )
+    result = answer(graph, question)
+    print_answer(result)
+    return 0 if result.error is None else 1
+
+
+def _eval(settings: Settings, gold: Path) -> int:
+    """Run the evaluation harness and print the headline metrics.
+
+    Imported lazily so that ``ask`` does not load the evaluation code.
+
+    Args:
+        settings: Runtime settings.
+        gold: Path to the JSONL gold file.
+
+    Returns:
+        0 when the run completes. Accuracy gating comes in Phase 4.
+    """
+    from querylens.evals.gold import load_gold
+    from querylens.evals.runner import run_eval
+
+    cases = load_gold(gold)
+    llm = build_llm(settings.provider, settings.model)
+    report = run_eval(settings, llm, cases)
+    print(f"model:               {settings.provider}/{settings.model}")
+    print(f"cases:               {report['total']}")
+    print(f"execution accuracy:  {report['execution_accuracy']:.1%}")
+    print(f"validation rejects:  {report['validation_rejection_rate']:.1%}")
+    print(f"errors by category:  {report['errors_by_category']}")
+    print(f"median latency:      {report['median_latency_ms']} ms")
+    print(f"tokens per question: {report['tokens_per_question']}")
+    return 0
+
+
+def print_answer(result: Answer) -> None:
+    """Print an `Answer` in a form a developer can read at a terminal.
+
+    Args:
+        result: The answer to display.
+    """
+    if result.sql:
+        print(f"SQL:\n  {result.sql}\n")
+    if result.explanation:
+        print(f"Explanation: {result.explanation}")
+    for item in result.assumptions:
+        print(f"Assumption:  {item}")
+    if result.error:
+        print(f"\nError [{result.error_category}]: {result.error}")
+        return
+    print(f"\n{' | '.join(result.columns)}")
+    for row in result.rows[:MAX_PRINTED_ROWS]:
+        print(" | ".join(str(v) for v in row))
+    if result.truncated:
+        print("(result truncated at the row limit)")
+    print(f"\n{len(result.rows)} row(s) in {result.latency_ms} ms")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

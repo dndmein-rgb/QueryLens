@@ -44,6 +44,7 @@ class Settings:
         databases: Map of database id to DSN, used by the API's `database_id`.
         policy: Safety limits applied to every query.
         sample_allowlist: Columns that may be sampled into the schema prompt.
+        eval_delay_s: Seconds to pause between eval cases, to respect rate limits.
     """
 
     readonly_dsn: str = DEFAULT_RO_DSN
@@ -52,6 +53,7 @@ class Settings:
     databases: dict[str, str] = field(default_factory=dict)
     policy: Policy = field(default_factory=Policy)
     sample_allowlist: tuple[tuple[str, str], ...] = DEFAULT_SAMPLE_ALLOWLIST
+    eval_delay_s: float = 0.0
 
 
 def _parse_provider(raw: str) -> Provider:
@@ -76,18 +78,39 @@ def _parse_provider(raw: str) -> Provider:
     raise ValueError(f"QUERYLENS_PROVIDER must be 'groq' or 'gemini', got {raw!r}")
 
 
+def _parse_delay(raw: str) -> float:
+    """Parse the eval pause, rejecting negative or non-numeric values.
+
+    Args:
+        raw: The value of ``QUERYLENS_EVAL_DELAY_S``.
+
+    Returns:
+        A non-negative number of seconds.
+
+    Raises:
+        ValueError: If the value is not a non-negative number.
+    """
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValueError(f"QUERYLENS_EVAL_DELAY_S must be a number, got {raw!r}") from exc
+    if value < 0:
+        raise ValueError("QUERYLENS_EVAL_DELAY_S must not be negative")
+    return value
+
+
 def load_settings() -> Settings:
     """Build `Settings` from environment variables with defaults.
 
     Recognized variables: ``QUERYLENS_RO_DSN``, ``QUERYLENS_PROVIDER``,
-    ``QUERYLENS_MODEL``. The API key comes from ``GROQ_API_KEY`` or
-    ``GEMINI_API_KEY`` and is read when the LLM is built.
+    ``QUERYLENS_MODEL``, ``QUERYLENS_EVAL_DELAY_S``. The API key comes from
+    ``GROQ_API_KEY`` or ``GEMINI_API_KEY`` and is read when the LLM is built.
 
     Returns:
         A populated `Settings` instance.
 
     Raises:
-        ValueError: If ``QUERYLENS_PROVIDER`` is not supported.
+        ValueError: If a variable has an unsupported value.
     """
     ro_dsn = os.environ.get("QUERYLENS_RO_DSN", DEFAULT_RO_DSN)
     provider = _parse_provider(os.environ.get("QUERYLENS_PROVIDER", DEFAULT_PROVIDER))
@@ -96,4 +119,5 @@ def load_settings() -> Settings:
         provider=provider,
         model=os.environ.get("QUERYLENS_MODEL", DEFAULT_MODELS[provider]),
         databases={"sample": ro_dsn},
+        eval_delay_s=_parse_delay(os.environ.get("QUERYLENS_EVAL_DELAY_S", "0")),
     )

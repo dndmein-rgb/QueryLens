@@ -21,6 +21,7 @@ jobs:
           --health-retries 20
     env:
       QUERYLENS_SAMPLE_DSN: postgresql://querylens:querylens@localhost:5433/sample_business
+      QUERYLENS_RO_DSN: postgresql://querylens_ro:querylens_ro@localhost:5433/sample_business
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
@@ -29,4 +30,7 @@ jobs:
       - run: uv run ruff format --check .
       - name: Apply schema
         run: PGPASSWORD=querylens psql -h localhost -p 5433 -U querylens -d sample_business -f infra/docker/init/01_schema.sql
+      - name: Apply read-only role
+        run: PGPASSWORD=querylens psql -h localhost -p 5433 -U querylens -d sample_business -f infra/docker/init/02_readonly_role.sql
+      - run: uv run pyright
       - run: uv run pytest

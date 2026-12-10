@@ -51,7 +51,7 @@ class LLMResponse:
     output_tokens: int
 
 
-class LLMProtocol(Protocol):
+class LLM(Protocol):
     """The interface the pipeline depends on."""
 
     def complete(self, system: str, user: str) -> LLMResponse:

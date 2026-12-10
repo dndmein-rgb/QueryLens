@@ -4,15 +4,16 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 
-from querylens.llm import LangChainLLM
-from querylens.pipeline.graph import PipelineDeps, build_graph
+from querylens.llm import LLM
+from querylens.pipeline.graph import PipelineDeps, PipelineGraph, build_graph
 from querylens.safety.policy import Policy
 from querylens.schema.introspect import introspect
 from querylens.schema.serialize import render_schema
 
 
 def make_schema_loader(
-    dsn: str, sample_allowlist: Iterable[tuple[str, str]] = ()
+    dsn: str,
+    sample_allowlist: Iterable[tuple[str, str]] = (),
 ) -> Callable[[], str]:
     """Return a function that renders the schema, reading the database once.
 
@@ -40,16 +41,16 @@ def make_schema_loader(
 def make_graph(
     *,
     dsn: str,
-    llm: LangChainLLM,
+    llm: LLM,
     policy: Policy | None = None,
     sample_allowlist: Iterable[tuple[str, str]] = (),
     schema_loader: Callable[[], str] | None = None,
-):
+) -> PipelineGraph:
     """Build a ready-to-use pipeline for one database.
 
     Args:
         dsn: Read-only connection string for the target database.
-        llm: The model interface.
+        llm: Any object satisfying the `LLM` protocol.
         policy: Safety limits. Defaults to `Policy()`.
         sample_allowlist: Columns that may be sampled into the prompt.
         schema_loader: Overrides schema loading. Tests use this to avoid a database.

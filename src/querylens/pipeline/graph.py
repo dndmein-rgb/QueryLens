@@ -16,7 +16,7 @@ from typing import Any, TypedDict
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
-from querylens.llm import LangChainLLM
+from querylens.llm import LLM
 from querylens.pipeline.output import GeneratedQuery, GenerationError, parse_generated
 from querylens.pipeline.prompt import SYSTEM_PROMPT, build_user_prompt
 from querylens.safety.errors import ExecutionError, ValidationError
@@ -66,13 +66,18 @@ class Answer:
 class PipelineDeps:
     """Collaborators the nodes need."""
 
-    llm: LangChainLLM
+    llm: LLM
     load_schema: Callable[[], str]
     dsn: str
     policy: Policy
 
 
-def build_graph(deps: PipelineDeps) -> CompiledStateGraph:
+#: The compiled pipeline type, with all four LangGraph generics spelled out.
+#: Using one alias everywhere avoids partially unknown types.
+PipelineGraph = CompiledStateGraph[PipelineState, None, PipelineState, PipelineState]
+
+
+def build_graph(deps: PipelineDeps) -> PipelineGraph:
     """Construct and compile the Phase 1 pipeline."""
 
     def load_schema(state: PipelineState) -> dict[str, Any]:
@@ -179,7 +184,7 @@ def build_graph(deps: PipelineDeps) -> CompiledStateGraph:
 
         return {"answer": final_answer}
 
-    graph = StateGraph(PipelineState)
+    graph: StateGraph[PipelineState, None, PipelineState, PipelineState] = StateGraph(PipelineState)
 
     graph.add_node("load_schema", load_schema)
     graph.add_node("generate", generate)
@@ -223,7 +228,7 @@ def _route_on_error(next_node: str) -> Callable[[PipelineState], str]:
 
 
 def answer(
-    graph: CompiledStateGraph,
+    graph: PipelineGraph,
     question: str,
     today: date | None = None,
 ) -> Answer:

@@ -5,7 +5,6 @@ description = "Natural-language questions over PostgreSQL, with verified SQL exe
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "anthropic>=2.19.0",
     "faker>=30.0",
     "fastapi>=0.166.0",
     "langchain-core>=1.9.3",
@@ -24,6 +23,7 @@ dev = [
     "ruff>=0.6",
     "pre-commit>=3.7",
     "httpx>=0.29.0",
+    "pyright>=1.1",
 ]
 
 [project.scripts]
@@ -39,6 +39,9 @@ packages = ["src/querylens"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra --strict-markers"
+
+
+
 
 [tool.ruff]
 line-length = 100
