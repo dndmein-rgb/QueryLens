@@ -276,10 +276,13 @@ def generate(seed: int = 42) -> Dataset:
 
 
 def load(dsn: str, ds: Dataset) -> None:
-    """Replace all sample data. Only run this against the sample database."""
+    """Replace all sample data. Only run this against the sample database.
+
+    Runs ANALYZE at the end. Without fresh statistics the planner's cost
+    estimates are guesses, and the cost ceiling in Policy depends on them.
+    """
     rows_by_table = ds.tables()
 
-    # Step 1: clear every table and commit, so the database is empty before loading.
     with psycopg.connect(dsn) as conn:
         truncate = sql.SQL("TRUNCATE {} RESTART IDENTITY CASCADE").format(
             sql.SQL(", ").join(sql.Identifier(t) for t in LOAD_ORDER)
@@ -289,7 +292,7 @@ def load(dsn: str, ds: Dataset) -> None:
         if row is None:
             raise RuntimeError("count query returned no rows")
         print(f"rows in regions after truncate: {row[0]}")
-    # Step 2: load each table in its own transaction, parents first.
+
     for table in LOAD_ORDER:
         columns = sql.SQL(", ").join(sql.Identifier(c) for c in COLUMNS[table])
         copy_stmt = sql.SQL("COPY {} ({}) FROM STDIN").format(sql.Identifier(table), columns)
@@ -297,6 +300,9 @@ def load(dsn: str, ds: Dataset) -> None:
             with cur.copy(copy_stmt) as copy:
                 for row in rows_by_table[table]:
                     copy.write_row(row)
+
+    with psycopg.connect(dsn) as conn:
+        conn.execute("ANALYZE")
 
 
 def main(argv: list[str] | None = None) -> None:

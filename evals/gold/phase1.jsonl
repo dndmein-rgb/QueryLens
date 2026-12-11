@@ -28,3 +28,4 @@
 {"id":"customers-signed-2025","category":"date_range","question":"How many customers signed up in 2025?","reference_sql":"SELECT COUNT(*) AS n FROM customers WHERE signup_date >= '2025-01-01' AND signup_date < '2026-01-01'"}
 {"id":"discounted-items","category":"aggregate","question":"How many order items had a discount?","reference_sql":"SELECT COUNT(*) AS n FROM order_items WHERE discount > 0"}
 {"id":"avg-units-per-item","category":"aggregate","question":"What is the average quantity per order item?","reference_sql":"SELECT AVG(quantity) AS avg_units FROM order_items"}
+{"id":"customers-signed-since-2023-coincidence","category":"coincidence","question":"How many customers signed up on or after 2023-01-01?","reference_sql":"SELECT COUNT(*) AS n FROM customers WHERE signup_date >= '2023-01-01'"}
