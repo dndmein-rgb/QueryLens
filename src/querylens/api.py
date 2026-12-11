@@ -4,11 +4,13 @@ Run it with::
 
     uv run uvicorn querylens.api:create_app --factory --reload
 
-The factory form lets tests inject a scripted LLM and a stub schema loader.
+Pipelines are built on first use, not at startup. A bad database address then
+fails one request with a clear error, instead of crashing the whole app.
 """
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable
 from typing import Any
 
@@ -18,7 +20,7 @@ from pydantic import BaseModel, Field
 from querylens.app import make_graph
 from querylens.config import Settings, load_settings
 from querylens.llm import LLM, build_llm
-from querylens.pipeline.graph import answer
+from querylens.pipeline.graph import PipelineGraph, answer
 
 
 class QueryRequest(BaseModel):
@@ -62,30 +64,41 @@ def create_app(
     Args:
         settings: Runtime settings. Defaults to `load_settings()`.
         llm: The model interface. Defaults to the configured provider.
-        schema_loader: Optional override for schema loading, used in tests.
+        schema_loader: Optional schema override, used in tests.
 
     Returns:
-        A configured FastAPI app with one compiled pipeline per database.
+        A configured FastAPI app. Pipelines are created per database on demand.
     """
-    settings = settings or load_settings()
-    llm = llm or build_llm(settings.provider, settings.model)
-    graphs = {
-        name: make_graph(
-            dsn=dsn,
-            llm=llm,
-            policy=settings.policy,
-            sample_allowlist=settings.sample_allowlist,
-            schema_loader=schema_loader,
-        )
-        for name, dsn in settings.databases.items()
-    }
+    cfg = settings or load_settings()
+    model: LLM = llm or build_llm(cfg.provider, cfg.model)
+
+    graphs: dict[str, PipelineGraph] = {}
+    lock = threading.Lock()
+
+    def graph_for(database_id: str) -> PipelineGraph | None:
+        """Return the pipeline for a database, building it on first use."""
+        dsn = cfg.databases.get(database_id)
+        if dsn is None:
+            return None
+        with lock:
+            graph = graphs.get(database_id)
+            if graph is None:
+                graph = make_graph(
+                    dsn=dsn,
+                    llm=model,
+                    policy=cfg.policy,
+                    sample_allowlist=cfg.sample_allowlist,
+                    schema_loader=schema_loader,
+                )
+                graphs[database_id] = graph
+            return graph
 
     app = FastAPI(title="QueryLens", version="0.1.0")
 
     @app.post("/query", response_model=QueryResponse)
     def query(req: QueryRequest) -> QueryResponse:
         """Answer a question. Failures are returned in the body with an error category."""
-        graph = graphs.get(req.database_id)
+        graph = graph_for(req.database_id)
         if graph is None:
             raise HTTPException(
                 status_code=404,
