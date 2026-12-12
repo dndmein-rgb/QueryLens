@@ -102,6 +102,7 @@ def _eval(settings: Settings, gold: Path) -> int:
     print(f"errors by category:  {report['errors_by_category']}")
     print(f"median latency:      {report['median_latency_ms']} ms")
     print(f"tokens per question: {report['tokens_per_question']}")
+    print(f"recovery by category: {report['recovery_by_category']}")
     return 0
 
 

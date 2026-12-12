@@ -115,3 +115,17 @@ def test_second_prompt_carries_the_correction() -> None:
     _, second_user = llm.calls[1]
     assert "previous attempt failed" not in first_user
     assert "previous attempt failed" in second_user
+
+
+def test_recovery_counts_cases_fixed_by_retry() -> None:
+    from querylens.evals.runner import CaseOutcome, recovery_by_category
+
+    outcomes = [
+        CaseOutcome("a", "easy", "correct", None, "SELECT 1", 10.0, 50, 2, "generation"),
+        CaseOutcome("b", "easy", "error", "generation", None, 10.0, 50, 3, "generation"),
+        CaseOutcome("c", "easy", "correct", None, "SELECT 1", 10.0, 20, 1, None),
+    ]
+    stats = recovery_by_category(outcomes)
+    assert stats == {
+        "generation": {"failed_first": 2, "recovered": 1, "recovery_rate": 50},
+    }
