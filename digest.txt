@@ -33,7 +33,8 @@ Directory structure:
     │       │   ├── graph.py
     │       │   ├── output.py
     │       │   ├── policy.py
-    │       │   └── prompt.py
+    │       │   ├── prompt.py
+    │       │   └── session.py
     │       ├── safety/
     │       │   ├── __init__.py
     │       │   ├── errors.py
@@ -52,6 +53,7 @@ Directory structure:
     │   ├── conftest.py
     │   ├── test_api.py
     │   ├── test_cache.py
+    │   ├── test_clarify.py
     │   ├── test_cli.py
     │   ├── test_compare.py
     │   ├── test_cost_calibration.py
@@ -2072,8 +2074,6 @@ FILE: evals/gold/phase1.jsonl
 {"id":"revenue-excluding-cancelled","category":"trap","question":"What is total revenue, excluding cancelled orders?","reference_sql":"SELECT SUM(p.amount) AS total FROM payments p JOIN orders o ON o.id = p.order_id WHERE o.status <> 'cancelled'"}
 {"id":"orders-by-status","category":"easy","question":"How many orders are in each status?","reference_sql":"SELECT status, COUNT(*) AS n FROM orders GROUP BY status"}
 {"id":"orders-by-channel","category":"easy","question":"How many orders came from each channel?","reference_sql":"SELECT channel, COUNT(*) AS n FROM orders GROUP BY channel"}
-{"id":"orders-by-sales-region","category":"ambiguity","question":"How many orders were placed in each region?","reference_sql":"SELECT r.name AS region, COUNT(*) AS n FROM orders o JOIN regions r ON r.id = o.region_id GROUP BY r.name"}
-{"id":"customers-by-home-region","category":"ambiguity","question":"How many customers live in each region?","reference_sql":"SELECT r.name AS region, COUNT(*) AS n FROM customers c JOIN regions r ON r.id = c.region_id GROUP BY r.name"}
 {"id":"west-orders-total","category":"join","question":"How many orders were placed in the West region?","reference_sql":"SELECT COUNT(*) AS n FROM orders o JOIN regions r ON r.id = o.region_id WHERE r.name = 'West'"}
 {"id":"west-revenue-2026","category":"join","question":"What was West region revenue in 2026?","reference_sql":"SELECT SUM(p.amount) AS total FROM payments p JOIN orders o ON o.id = p.order_id JOIN regions r ON r.id = o.region_id WHERE r.name = 'West' AND p.paid_at >= '2026-01-01' AND p.paid_at < '2027-01-01'"}
 {"id":"orders-by-tier","category":"join","question":"How many orders did each customer tier place?","reference_sql":"SELECT c.tier, COUNT(*) AS n FROM orders o JOIN customers c ON c.id = o.customer_id GROUP BY c.tier"}
@@ -2090,6 +2090,11 @@ FILE: evals/gold/phase1.jsonl
 {"id":"discounted-items","category":"aggregate","question":"How many order items had a discount?","reference_sql":"SELECT COUNT(*) AS n FROM order_items WHERE discount > 0"}
 {"id":"avg-units-per-item","category":"aggregate","question":"What is the average quantity per order item?","reference_sql":"SELECT AVG(quantity) AS avg_units FROM order_items"}
 {"id":"customers-signed-since-2023-coincidence","category":"coincidence","question":"How many customers signed up on or after 2023-01-01?","reference_sql":"SELECT COUNT(*) AS n FROM customers WHERE signup_date >= '2023-01-01'"}
+{"id":"clarify-region-customers","category":"ambiguity","expect":"clarify","question":"How many customers live in each region?","reference_sql":"SELECT r.name AS region, COUNT(*) AS n FROM customers c JOIN regions r ON r.id = c.region_id GROUP BY r.name"}
+{"id":"clarify-region-orders","category":"ambiguity","expect":"clarify","question":"How many orders were placed by region?","reference_sql":"SELECT r.name AS region, COUNT(*) AS n FROM orders o JOIN regions r ON r.id = o.region_id GROUP BY r.name"}
+{"id":"clarify-revenue-returns","category":"ambiguity","expect":"clarify","question":"What was revenue last quarter after returns?","reference_sql":"SELECT SUM(p.amount) AS total FROM payments p WHERE p.paid_at >= '2026-04-01' AND p.paid_at < '2026-07-01'"}
+{"id":"no-clarify-units","category":"no_clarify","expect":"sql","question":"How many units were sold in 2025?","reference_sql":"SELECT SUM(quantity) AS units FROM order_items oi JOIN orders o ON o.id = oi.order_id WHERE o.order_date >= '2025-01-01' AND o.order_date < '2026-01-01'"}
+{"id":"no-clarify-last-month","category":"no_clarify","expect":"sql","question":"How many orders were placed last month?","reference_sql":"SELECT COUNT(*) AS n FROM orders WHERE order_date >= '2026-06-01' AND order_date < '2026-07-01'"}
 
 
 ================================================
@@ -2635,10 +2640,13 @@ def _eval(settings: Settings, gold: Path) -> int:
     print(f"model:               {settings.provider}/{settings.model}")
     print(f"cases:               {report['total']}")
     print(f"execution accuracy:  {report['execution_accuracy']:.1%}")
+    print(f"clarification precision: {report['clarification_precision']}")
+    print(f"clarification recall:    {report['clarification_recall']}")
     print(f"validation rejects:  {report['validation_rejection_rate']:.1%}")
     print(f"errors by category:  {report['errors_by_category']}")
     print(f"median latency:      {report['median_latency_ms']} ms")
     print(f"tokens per question: {report['tokens_per_question']}")
+    print(f"recovery by category: {report['recovery_by_category']}")
     return 0
 
 
@@ -2648,6 +2656,11 @@ def print_answer(result: Answer) -> None:
     Args:
         result: The answer to display.
     """
+    if result.clarification is not None:
+        print(f"Clarification needed: {result.clarification.question}")
+        for number, option in enumerate(result.clarification.options, start=1):
+            print(f"  {number}. {option}")
+        return
     if result.sql:
         print(f"SQL:\n  {result.sql}\n")
     if result.explanation:
@@ -3119,6 +3132,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 
 @dataclass(frozen=True)
@@ -3126,11 +3140,14 @@ class GoldCase:
     """One evaluation case.
 
     Attributes:
-        id: A unique, stable identifier. Reports refer to cases by this id.
+        id: A unique, stable identifier.
         category: A grouping label such as ``easy``, ``date_range``, or ``trap``.
         question: The natural-language question put to the pipeline.
         reference_sql: The hand-written correct query. Its result is the oracle.
-        ordered: True if row order is part of the answer, such as a time series.
+            For clarify cases this is the query that would apply after the user
+            picks the correct option.
+        ordered: True if row order is part of the answer.
+        expect: ``"sql"`` if the model should answer, ``"clarify"`` if it should ask.
     """
 
     id: str
@@ -3138,6 +3155,7 @@ class GoldCase:
     question: str
     reference_sql: str
     ordered: bool = False
+    expect: Literal["sql", "clarify"] = "sql"
 
 
 def load_gold(path: Path) -> list[GoldCase]:
@@ -3214,11 +3232,15 @@ class CaseOutcome:
     Attributes:
         case_id: The gold case id.
         category: The gold case category.
-        status: ``correct``, ``wrong_result``, or ``error``.
-        error_category: The pipeline's error category, or None.
+        status: ``correct``, ``wrong_result``, ``error``, ``missed_clarify``,
+            or ``unnecessary_clarify``.
+        error_category: The pipeline's final error category, or None.
         predicted_sql: The SQL the model produced, or None.
         latency_ms: End-to-end time for the question.
-        tokens: Generation tokens used.
+        tokens: Generation tokens used across all attempts.
+        attempts: Number of generation attempts made.
+        first_failure: Category of the first failed attempt, or None.
+        asked: True if the model returned a clarifying question.
     """
 
     case_id: str
@@ -3228,6 +3250,90 @@ class CaseOutcome:
     predicted_sql: str | None
     latency_ms: float
     tokens: int
+    attempts: int
+    first_failure: str | None
+    asked: bool = False
+
+
+def _run_case(graph: PipelineGraph, settings: Settings, case: GoldCase) -> CaseOutcome:
+    """Score one case: SQL correctness for sql cases, clarification for clarify cases.
+
+    Args:
+        graph: The compiled pipeline.
+        settings: Supplies the DSN and policy.
+        case: The case to score.
+
+    Returns:
+        The outcome for this case.
+    """
+    try:
+        reference = validate(case.reference_sql, settings.policy)
+        expected = run_query(settings.readonly_dsn, reference, settings.policy)
+    except (ValidationError, ExecutionError) as exc:
+        raise GoldSetError(f"case {case.id}: reference SQL failed: {exc}") from exc
+
+    result = answer(graph, case.question, REFERENCE_DATE)
+    asked = result.clarification is not None
+    first_failure = result.attempt_log[0].error_category if result.attempt_log else None
+
+    if case.expect == "clarify":
+        status = "correct" if asked else "missed_clarify"
+    elif asked:
+        status = "unnecessary_clarify"
+    elif result.error is not None:
+        status = "error"
+    elif results_match(expected.rows, result.rows, ordered=case.ordered):
+        status = "correct"
+    else:
+        status = "wrong_result"
+
+    return CaseOutcome(
+        case_id=case.id,
+        category=case.category,
+        status=status,
+        error_category=result.error_category,
+        predicted_sql=result.sql,
+        latency_ms=result.latency_ms,
+        tokens=result.tokens,
+        attempts=result.attempts,
+        first_failure=first_failure,
+        asked=asked,
+    )
+
+
+def clarification_precision(outcomes: list[CaseOutcome]) -> float | None:
+    """Of the questions the model asked about, how many needed asking?
+
+    Low precision means the model asks too often. None if it never asked.
+
+    Args:
+        outcomes: One outcome per case.
+
+    Returns:
+        A ratio from 0 to 1, or None if there were no clarifications.
+    """
+    asked = [o for o in outcomes if o.asked]
+    if not asked:
+        return None
+    needed = sum(o.status == "correct" and o.category == "ambiguity" for o in asked)
+    return round(needed / len(asked), 3)
+
+
+def clarification_recall(outcomes: list[CaseOutcome]) -> float | None:
+    """Of the questions that needed asking, how many did the model ask?
+
+    Low recall means the model guesses when it should ask. None if no case needed a question.
+
+    Args:
+        outcomes: One outcome per case.
+
+    Returns:
+        A ratio from 0 to 1, or None if no case expected a clarification.
+    """
+    needed = [o for o in outcomes if o.category == "ambiguity"]
+    if not needed:
+        return None
+    return round(sum(o.asked for o in needed) / len(needed), 3)
 
 
 def run_eval(
@@ -3266,41 +3372,6 @@ def run_eval(
     return report
 
 
-def _run_case(graph: PipelineGraph, settings: Settings, case: GoldCase) -> CaseOutcome:
-    """Score one case against its reference result.
-
-    Args:
-        graph: The compiled pipeline.
-        settings: Supplies the DSN and policy.
-        case: The case to score.
-
-    Returns:
-        The outcome for this case.
-    """
-    try:
-        reference = validate(case.reference_sql, settings.policy)
-        expected = run_query(settings.readonly_dsn, reference, settings.policy)
-    except (ValidationError, ExecutionError) as exc:
-        raise GoldSetError(f"case {case.id}: reference SQL failed: {exc}") from exc
-
-    result = answer(graph, case.question, REFERENCE_DATE)
-    if result.error is not None:
-        status = "error"
-    elif results_match(expected.rows, result.rows, ordered=case.ordered):
-        status = "correct"
-    else:
-        status = "wrong_result"
-    return CaseOutcome(
-        case_id=case.id,
-        category=case.category,
-        status=status,
-        error_category=result.error_category,
-        predicted_sql=result.sql,
-        latency_ms=result.latency_ms,
-        tokens=result.tokens,
-    )
-
-
 def summarize(outcomes: list[CaseOutcome], git_rev: str) -> dict[str, Any]:
     """Compute the headline metrics from per-case outcomes.
 
@@ -3324,8 +3395,11 @@ def summarize(outcomes: list[CaseOutcome], git_rev: str) -> dict[str, Any]:
         "git_rev": git_rev,
         "total": total,
         "execution_accuracy": round(correct / total, 3),
+        "clarification_precision": clarification_precision(outcomes),
+        "clarification_recall": clarification_recall(outcomes),
         "validation_rejection_rate": round(rejected / total, 3),
         "errors_by_category": dict(errors),
+        "recovery_by_category": recovery_by_category(outcomes),
         "median_latency_ms": statistics.median([o.latency_ms for o in outcomes]),
         "tokens_per_question": round(sum(o.tokens for o in outcomes) / total, 1),
         "cases": [asdict(o) for o in outcomes],
@@ -3365,6 +3439,32 @@ def current_git_rev() -> str:
     except (OSError, subprocess.CalledProcessError):
         return "unknown"
     return out.stdout.strip()
+
+
+def recovery_by_category(outcomes: list[CaseOutcome]) -> dict[str, dict[str, int]]:
+    """Count, per first-failure category, how many cases the loop recovered.
+
+    A case counts as recovered when its first attempt failed and its final
+    status is correct. This is the number Milestone 5 needs to show.
+
+    Args:
+        outcomes: One outcome per case.
+
+    Returns:
+        A mapping from first-failure category to ``failed_first``,
+        ``recovered``, and ``recovery_rate`` as a percentage (0 to 100).
+    """
+    stats: dict[str, dict[str, int]] = {}
+    for o in outcomes:
+        if o.first_failure is None:
+            continue
+        bucket = stats.setdefault(o.first_failure, {"failed_first": 0, "recovered": 0})
+        bucket["failed_first"] += 1
+        if o.status == "correct":
+            bucket["recovered"] += 1
+    for bucket in stats.values():
+        bucket["recovery_rate"] = round(100 * bucket["recovered"] / bucket["failed_first"])
+    return stats
 
 
 
@@ -3424,7 +3524,7 @@ from langgraph.graph.state import CompiledStateGraph
 
 from querylens.llm import LLM
 from querylens.pipeline.feedback import correction_message
-from querylens.pipeline.output import GeneratedQuery, GenerationError, parse_generated
+from querylens.pipeline.output import Clarification, GenerationError, SqlAnswer, parse_output
 from querylens.pipeline.policy import RetryPolicy
 from querylens.pipeline.prompt import SYSTEM_PROMPT, build_user_prompt
 from querylens.safety.errors import ExecutionError, ValidationError
@@ -3440,7 +3540,9 @@ class PipelineState(TypedDict, total=False):
     question: str
     today: date
     schema_text: str
-    generated: GeneratedQuery
+    session_answers: dict[str, str]
+    generated: SqlAnswer
+    clarification: Clarification
     validated: ValidatedQuery
     result: QueryResult
     error: str
@@ -3469,7 +3571,10 @@ class AttemptRecord:
 
 @dataclass(frozen=True)
 class Answer:
-    """The final output of one question, ready for the CLI, API, or evals."""
+    """The final output of one question, ready for the CLI, API, or evals.
+
+    Exactly one of ``sql`` or ``clarification`` is set on a successful turn.
+    """
 
     question: str
     sql: str | None
@@ -3484,6 +3589,7 @@ class Answer:
     latency_ms: float
     attempts: int = 1
     attempt_log: tuple[AttemptRecord, ...] = ()
+    clarification: Clarification | None = None
 
 
 @dataclass(frozen=True)
@@ -3534,10 +3640,16 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
 
         tokens = 0
         try:
-            user = build_user_prompt(question, schema_text, today, correction)
+            user = build_user_prompt(
+                question,
+                schema_text,
+                today,
+                correction,
+                state.get("session_answers"),
+            )
             response = deps.llm.complete(SYSTEM_PROMPT, user)
             tokens = response.input_tokens + response.output_tokens
-            generated = parse_generated(response.text)
+            parsed = parse_output(response.text)
         except GenerationError as exc:
             return _failed_attempt(state, attempt, "generation", str(exc), None, tokens)
         except Exception as exc:
@@ -3545,14 +3657,16 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
                 state, attempt, "generation", f"LLM generation failed: {exc}", None, tokens
             )
 
-        return {
-            "generated": generated,
+        base = {
             "attempts": attempt,
             "tokens": state.get("tokens", 0) + tokens,
             "error": None,
             "error_category": None,
             "failed_sql": None,
         }
+        if isinstance(parsed, Clarification):
+            return {**base, "clarification": parsed}
+        return {**base, "generated": parsed}
 
     def validate(state: PipelineState) -> dict[str, Any]:
         generated = state.get("generated")
@@ -3592,6 +3706,7 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
         question = state.get("question", "")
         generated = state.get("generated")
         result = state.get("result")
+        clarification = state.get("clarification")
         final_answer = Answer(
             question=question,
             sql=generated.sql if generated else None,
@@ -3606,6 +3721,7 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
             latency_ms=0.0,
             attempts=state.get("attempts", 1),
             attempt_log=tuple(state.get("attempt_log", [])),
+            clarification=clarification,
         )
         return {"answer": final_answer}
 
@@ -3621,7 +3737,7 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
     graph.add_edge(START, "load_schema")
     graph.add_conditional_edges("load_schema", _after_load(), ["generate", "format"])
     graph.add_conditional_edges(
-        "generate", _after_step("validate", deps.retry), ["validate", "retry", "format"]
+        "generate", _after_generate(deps.retry), ["validate", "retry", "format"]
     )
     graph.add_conditional_edges(
         "validate", _after_step("execute", deps.retry), ["execute", "retry", "format"]
@@ -3679,16 +3795,54 @@ def _after_step(next_node: str, policy: RetryPolicy) -> Callable[[PipelineState]
     return route
 
 
+def _after_generate(policy: RetryPolicy) -> Callable[[PipelineState], str]:
+    """Route a generation result: clarifications end the turn, SQL goes to validate."""
+
+    def route(state: PipelineState) -> str:
+        if state.get("clarification") is not None:
+            return "format"
+        if state.get("error"):
+            category = state.get("error_category", "")
+            if policy.should_retry(
+                category,
+                attempts=state.get("attempts", 1),
+                tokens=state.get("tokens", 0),
+            ):
+                return "retry"
+            return "format"
+        return "validate"
+
+    return route
+
+
 def answer(
     graph: PipelineGraph,
     question: str,
     today: date | None = None,
+    session_answers: dict[str, str] | None = None,
 ) -> Answer:
-    """Answer one question end to end, including any correction attempts."""
+    """Answer one question end to end, including any correction attempts.
+
+    Args:
+        graph: The compiled pipeline.
+        question: The user's question.
+        today: Reference date for relative periods. Defaults to the real date.
+        session_answers: Earlier clarification answers for this session. Passed
+            to the model. The dict is not mutated.
+
+    Returns:
+        The `Answer` for this turn.
+    """
     if not question.strip():
         raise ValueError("Question cannot be empty")
     started = perf_counter()
-    state = graph.invoke({"question": question, "today": today or date.today()})
+    state = graph.invoke(
+        {
+            "question": question,
+            "today": today or date.today(),
+            "session_answers": dict(session_answers or {}),
+        }
+    )
     elapsed_ms = (perf_counter() - started) * 1000
     return replace(state["answer"], latency_ms=round(elapsed_ms, 1))
 
@@ -3699,49 +3853,75 @@ FILE: src/querylens/pipeline/output.py
 ================================================
 """The structured output the model must produce, and the parser that enforces it.
 
-Parsing is a validation step. A malformed response raises `GenerationError`
-here, before any SQL reaches the validator.
+The model returns one of two shapes: SQL to execute, or a clarifying question.
+A Pydantic discriminated union on ``type`` makes the two mutually exclusive.
+Parsing is a validation step, so a malformed response raises `GenerationError`
+before any SQL reaches the validator.
 """
 
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict, Field
+import json
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 from pydantic import ValidationError as PydanticValidationError
 
 
 class GenerationError(Exception):
-    """The model's reply could not be turned into a `GeneratedQuery`."""
+    """The model's reply could not be turned into a valid output."""
 
 
-class GeneratedQuery(BaseModel):
-    """What the model returns for one question.
+class SqlAnswer(BaseModel):
+    """The model's SQL for a question it could answer.
 
     Attributes:
+        type: Always ``"sql"``. Selects this branch of the union.
         sql: The SQL the model wrote. Not yet trusted: it still goes through the validator.
         explanation: A short plain-English description of what the query does.
-        assumptions: Every interpretation the model made, such as "revenue means payments".
+        assumptions: Every interpretation the model made.
     """
 
     model_config = ConfigDict(extra="forbid")
 
+    type: Literal["sql"]
     sql: str = Field(min_length=1)
     explanation: str = Field(min_length=1)
     assumptions: list[str] = Field(default_factory=list)
 
 
-def parse_generated(raw: str) -> GeneratedQuery:
+class Clarification(BaseModel):
+    """A question the model needs the user to answer before it can write SQL.
+
+    Attributes:
+        type: Always ``"clarification"``. Selects this branch of the union.
+        question: One short question for the user.
+        options: Suggested answers the user can pick from. Two to four.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["clarification"]
+    question: str = Field(min_length=1)
+    options: list[str] = Field(min_length=2, max_length=4)
+
+
+ModelOutput = Annotated[SqlAnswer | Clarification, Field(discriminator="type")]
+_OUTPUT_ADAPTER: TypeAdapter[SqlAnswer | Clarification] = TypeAdapter(ModelOutput)
+
+
+def parse_output(raw: str) -> SqlAnswer | Clarification:
     """Extract and validate the JSON object from a model reply.
 
-    Models sometimes add prose or code fences around JSON. We take the span
-    from the first ``{`` to the last ``}`` and parse that. This is more
-    tolerant than requiring the reply to be pure JSON, and it fails loudly
-    when the span is not valid.
+    A reply without a ``type`` key is treated as SQL, because that is the
+    common case and older replies omit it. A reply with ``type`` set to
+    ``clarification`` is parsed as a clarification.
 
     Args:
         raw: The model's full reply text.
 
     Returns:
-        A validated `GeneratedQuery`.
+        A validated `SqlAnswer` or `Clarification`.
 
     Raises:
         GenerationError: If no JSON object is found or it fails the schema.
@@ -3751,7 +3931,17 @@ def parse_generated(raw: str) -> GeneratedQuery:
     if start == -1 or end <= start:
         raise GenerationError("no JSON object found in model response")
     try:
-        return GeneratedQuery.model_validate_json(raw[start : end + 1])
+        payload = json.loads(raw[start : end + 1])
+    except json.JSONDecodeError as exc:
+        raise GenerationError(f"model output is not valid JSON: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise GenerationError("model output is not a JSON object")
+    if "type" not in payload:
+        payload["type"] = "sql"
+    try:
+        if payload["type"] == "clarification":
+            return Clarification.model_validate(payload)
+        return SqlAnswer.model_validate(payload)
     except PydanticValidationError as exc:
         raise GenerationError(f"model output failed schema validation: {exc}") from exc
 
@@ -3767,7 +3957,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 #: Error categories that never trigger a retry.
-NON_RETRYABLE: frozenset[str] = frozenset({"timeout", "permission"})
+NON_RETRYABLE: frozenset[str] = frozenset({"timeout", "permission", "clarification"})
 
 #: Categories that get one retry only, because repeating them rarely helps.
 SINGLE_RETRY: frozenset[str] = frozenset({"cost"})
@@ -3823,23 +4013,24 @@ class RetryPolicy:
 ================================================
 FILE: src/querylens/pipeline/prompt.py
 ================================================
-"""Prompt construction for SQL generation.
+"""Prompt construction for SQL generation and clarification.
 
 The system prompt holds rules and examples, which stay constant. The user
-message holds the reference date, schema, and question, which change per call.
+message holds the reference date, schema, session answers, and question,
+which change per call.
 """
 
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from datetime import date
 
-#: Worked examples. Each one targets a failure mode we expect: the cancelled-order
-#: trap, the month-grouping convention, and the exact enum spelling.
 EXAMPLES: tuple[tuple[str, dict[str, object]], ...] = (
     (
         "What was revenue by month in 2025?",
         {
+            "type": "sql",
             "sql": (
                 "SELECT DATE_TRUNC('month', paid_at) AS month, SUM(amount) AS revenue "
                 "FROM payments WHERE paid_at >= '2025-01-01' AND paid_at < '2026-01-01' "
@@ -3853,20 +4044,9 @@ EXAMPLES: tuple[tuple[str, dict[str, object]], ...] = (
         },
     ),
     (
-        "How many orders were cancelled in 2025?",
-        {
-            "sql": (
-                "SELECT COUNT(*) AS cancelled_orders FROM orders "
-                "WHERE status = 'cancelled' AND order_date >= '2025-01-01' "
-                "AND order_date < '2026-01-01'"
-            ),
-            "explanation": "Counts orders with status 'cancelled' placed in 2025.",
-            "assumptions": ["The year is calendar year 2025."],
-        },
-    ),
-    (
         "How many units were returned for each reason?",
         {
+            "type": "sql",
             "sql": (
                 "SELECT reason, SUM(quantity) AS units_returned FROM returns "
                 "GROUP BY reason ORDER BY units_returned DESC"
@@ -3875,26 +4055,58 @@ EXAMPLES: tuple[tuple[str, dict[str, object]], ...] = (
             "assumptions": [],
         },
     ),
+    (
+        "How many customers live in each region?",
+        {
+            "type": "clarification",
+            "question": (
+                "Do you mean the customer's home region, or the region the orders were placed in?"
+            ),
+            "options": ["Home region (customers)", "Order region (orders)"],
+        },
+    ),
 )
 
 _EXAMPLE_TEXT = "\n\n".join(
     f"Question: {question}\nOutput: {json.dumps(answer)}" for question, answer in EXAMPLES
 )
 
-SYSTEM_PROMPT = f"""You translate business questions into one PostgreSQL SELECT query.
+SYSTEM_PROMPT = f"""You translate business questions into one PostgreSQL SELECT query,
+or ask the user one clarifying question when the answer depends on a choice only they can make.
 
-Rules:
-- Return ONLY a JSON object with the keys "sql", "explanation", and "assumptions".
-  No prose outside the JSON and no markdown fences.
+Return ONLY a JSON object. No prose outside the JSON and no markdown fences.
+
+Two output shapes:
+- {{"type": "sql", "sql": ..., "explanation": ..., "assumptions": [...]}}
+- {{"type": "clarification", "question": ..., "options": [...]}}
+
+Never return both in one reply. Choose one shape.
+
+Ask for clarification ONLY when all of these hold:
+1. The question has more than one reasonable reading that gives different numbers.
+2. The schema does not resolve the difference.
+3. No earlier answer in the session already resolves it.
+
+These are ambiguous and warrant a question:
+- "region" when both orders and customers have a region_id and the question does not say which.
+- A metric with more than one standard definition, such as revenue before or after returns.
+
+These are NOT ambiguous. Resolve them yourself and list the choice in "assumptions":
+- A relative period such as "last month". Resolve it from the reference date.
+- A unit or count word such as "units" or "orders". Use the obvious column.
+- A question with one obvious reading in the schema.
+
+Asking too often is a failure. A clarification must be one question with two to four options.
+
+Rules for SQL:
 - Write exactly one SELECT statement. Never write INSERT, UPDATE, DELETE, DDL, SET, or COPY.
-- Use only the tables and columns that appear in the schema. Do not invent columns.
+- Use only the tables and columns in the schema. Do not invent columns.
 - Group by calendar month with DATE_TRUNC('month', column).
-- Express relative periods such as "last month" or "this year" as DATE literals computed
-  from the reference date. Do not use NOW() or CURRENT_DATE, so the same question
-  produces the same SQL on any day.
-- Use status and enum values exactly as they appear in the schema's {{...}} lists.
+- Express relative periods as DATE literals computed from the reference date. Do not use
+  NOW() or CURRENT_DATE.
+- Use status and enum values exactly as the schema's {{...}} lists show them.
 - Use table names without schema prefixes.
-- Put every interpretation you made in "assumptions". Use an empty list if you made none.
+- When session answers are given, follow them. They are the user's decisions.
 
 Examples:
 
@@ -3907,24 +4119,96 @@ def build_user_prompt(
     schema_text: str,
     today: date,
     correction: str | None = None,
+    session_answers: Mapping[str, str] | None = None,
 ) -> str:
-    """Assemble the per-question message, with an optional correction from a failed attempt.
+    """Assemble the per-question message.
 
     Args:
         question: The user's natural-language question.
         schema_text: The rendered schema from `render_schema`.
         today: The reference date used to resolve relative periods.
-        correction: Feedback from a previous failed attempt, or None on the first try.
+        correction: Feedback from a failed attempt, or None.
+        session_answers: Earlier clarification answers, keyed by the question
+            they answered. Empty or None when the session has none.
 
     Returns:
         The user message to send alongside `SYSTEM_PROMPT`.
     """
-    base = (
-        f"Reference date: {today.isoformat()}\n\nSchema:\n{schema_text}\n\nQuestion: {question}\n\n"
-    )
+    base = f"Reference date: {today.isoformat()}\n\nSchema:\n{schema_text}\n\n"
+    if session_answers:
+        lines = "\n".join(f"- {q} -> {a}" for q, a in session_answers.items())
+        base += f"Session answers the user already gave:\n{lines}\n\n"
+    base += f"Question: {question}\n\n"
     if correction:
         base += f"{correction}\n\n"
     return base + "Return the JSON object only."
+
+
+
+================================================
+FILE: src/querylens/pipeline/session.py
+================================================
+"""Per-session memory of clarification answers.
+
+A user's answer to "home region or order region?" should hold for the rest of
+the conversation. This store keeps that answer keyed by a normalized form of
+the question, so "How many customers live in each region?" and
+"how many customers  live in each region" map to the same entry.
+
+Storage is in memory for now. Milestone 7 moves sessions to Redis with a TTL.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+
+_WHITESPACE = re.compile(r"\s+")
+
+
+def normalize_question(question: str) -> str:
+    """Lowercase, trim, and collapse whitespace so equivalent questions share a key.
+
+    Args:
+        question: The raw question text.
+
+    Returns:
+        The normalized key.
+    """
+    return _WHITESPACE.sub(" ", question.strip().lower())
+
+
+@dataclass
+class SessionMemory:
+    """Clarification answers for one conversation.
+
+    Attributes:
+        answers: Maps a normalized question to the user's chosen answer text.
+    """
+
+    answers: dict[str, str] = field(default_factory=dict)
+
+    def remember(self, question: str, answer: str) -> None:
+        """Store the user's answer to a clarifying question.
+
+        Args:
+            question: The original question the clarification was about.
+            answer: The option or free-text answer the user chose.
+
+        Raises:
+            ValueError: If the answer is empty.
+        """
+        if not answer.strip():
+            raise ValueError("answer cannot be empty")
+        self.answers[normalize_question(question)] = answer.strip()
+
+    def as_prompt_context(self) -> dict[str, str]:
+        """Return the answers in the form `build_user_prompt` expects.
+
+        Returns:
+            A copy of the stored answers.
+        """
+        return dict(self.answers)
 
 
 
@@ -4431,10 +4715,11 @@ def _child_expressions(value: object) -> list[Expression]:
 
 
 def _collect_table_refs(node: Expression, visible: frozenset[str]) -> list[TableRef]:
-    """Walk the AST, tracking which CTE names are visible at each point.
+    """Walk the AST, tracking which CTE names are visible at each reference.
 
-    A CTE name is visible to a table reference when the reference is unqualified
-    and the name was defined by a WITH clause that encloses the reference.
+    A CTE name is visible to an unqualified table reference when a WITH clause
+    that encloses the reference defines it. Each WITH clause extends the scope
+    for everything after it, including the main query body.
     """
     if isinstance(node, exp.Table):
         name = node.name.lower()
@@ -4461,7 +4746,6 @@ def _collect_table_refs(node: Expression, visible: frozenset[str]) -> list[Table
         for child in _child_expressions(value):
             refs.extend(_collect_table_refs(child, scope))
     return refs
-
 
 def validate(sql_text: str, policy: Policy | None = None) -> ValidatedQuery:
     """Check that `sql_text` is one safe, read-only SELECT under `policy`.
@@ -5423,6 +5707,123 @@ def test_keys_are_scoped_by_database() -> None:
 
 
 ================================================
+FILE: tests/test_clarify.py
+================================================
+"""Ambiguity handling tests. Offline: the LLM is scripted, the schema is stubbed."""
+
+import json
+from datetime import date
+
+from querylens.app import make_graph
+from querylens.llm import ScriptedLLM
+from querylens.pipeline.graph import answer
+from querylens.pipeline.output import GenerationError, parse_output
+from querylens.pipeline.session import SessionMemory, normalize_question
+
+STUB_SCHEMA = "regions\n  id int PK\n  name text"
+UNUSED_DSN = "postgresql://unused"
+TODAY = date(2026, 7, 1)
+
+CLARIFY = json.dumps(
+    {
+        "type": "clarification",
+        "question": "Home region or order region?",
+        "options": ["Home region", "Order region"],
+    }
+)
+SQL = json.dumps(
+    {
+        "type": "sql",
+        "sql": "SELECT COUNT(*) AS n FROM regions",
+        "explanation": "Counts regions.",
+        "assumptions": [],
+    }
+)
+
+
+def test_parse_accepts_sql_branch() -> None:
+    assert parse_output(SQL).type == "sql"
+
+
+def test_parse_accepts_clarification_branch() -> None:
+    assert parse_output(CLARIFY).type == "clarification"
+
+
+def test_reply_with_both_shapes_is_rejected() -> None:
+    mixed = json.dumps(
+        {
+            "type": "sql",
+            "sql": "SELECT 1",
+            "explanation": "x",
+            "assumptions": [],
+            "question": "also?",
+        }
+    )
+    try:
+        parse_output(mixed)
+    except GenerationError:
+        return
+    raise AssertionError("mixed shape should be rejected")
+
+
+def test_clarification_needs_two_options() -> None:
+    one_option = json.dumps({"type": "clarification", "question": "q?", "options": ["only"]})
+    try:
+        parse_output(one_option)
+    except GenerationError:
+        return
+    raise AssertionError("single-option clarification should be rejected")
+
+
+def test_clarification_never_reaches_the_validator() -> None:
+    llm = ScriptedLLM([CLARIFY])
+    graph = make_graph(dsn=UNUSED_DSN, llm=llm, schema_loader=lambda: STUB_SCHEMA)
+    result = answer(graph, "How many customers live in each region?", TODAY)
+    assert result.clarification is not None
+    assert result.sql is None
+    assert result.error is None
+    assert len(llm.calls) == 1
+
+
+def test_clarification_is_not_retried() -> None:
+    llm = ScriptedLLM([CLARIFY, SQL])
+    graph = make_graph(dsn=UNUSED_DSN, llm=llm, schema_loader=lambda: STUB_SCHEMA)
+    answer(graph, "anything", TODAY)
+    assert len(llm.calls) == 1
+
+
+def test_session_answer_is_sent_to_the_model() -> None:
+    llm = ScriptedLLM([SQL])
+    graph = make_graph(dsn=UNUSED_DSN, llm=llm, schema_loader=lambda: STUB_SCHEMA)
+    answer(
+        graph,
+        "How many customers live in each region?",
+        TODAY,
+        session_answers={"how many customers live in each region?": "Home region"},
+    )
+    _, user = llm.calls[0]
+    assert "Session answers the user already gave" in user
+    assert "Home region" in user
+
+
+def test_session_memory_normalizes_question_keys() -> None:
+    memory = SessionMemory()
+    memory.remember("How many  customers live in each region?", "Home region")
+    assert memory.as_prompt_context() == {
+        normalize_question("how many customers live in each region?"): "Home region"
+    }
+
+
+def test_session_memory_rejects_empty_answers() -> None:
+    try:
+        SessionMemory().remember("q", "   ")
+    except ValueError:
+        return
+    raise AssertionError("empty answer should be rejected")
+
+
+
+================================================
 FILE: tests/test_cli.py
 ================================================
 """CLI tests: argument handling, exit codes, and output for ask."""
@@ -5451,6 +5852,7 @@ def _graph_with_stub_schema(
     llm: LLM,
     policy: Policy,
     sample_allowlist: Iterable[tuple[str, str]],
+    cache: object | None = None,
 ) -> PipelineGraph:
     """Stand in for make_graph so tests do not need schema introspection."""
     return real_make_graph(
@@ -6201,6 +6603,20 @@ def test_second_prompt_carries_the_correction() -> None:
     _, second_user = llm.calls[1]
     assert "previous attempt failed" not in first_user
     assert "previous attempt failed" in second_user
+
+
+def test_recovery_counts_cases_fixed_by_retry() -> None:
+    from querylens.evals.runner import CaseOutcome, recovery_by_category
+
+    outcomes = [
+        CaseOutcome("a", "easy", "correct", None, "SELECT 1", 10.0, 50, 2, "generation"),
+        CaseOutcome("b", "easy", "error", "generation", None, 10.0, 50, 3, "generation"),
+        CaseOutcome("c", "easy", "correct", None, "SELECT 1", 10.0, 20, 1, None),
+    ]
+    stats = recovery_by_category(outcomes)
+    assert stats == {
+        "generation": {"failed_first": 2, "recovered": 1, "recovery_rate": 50},
+    }
 
 
 

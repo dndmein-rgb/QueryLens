@@ -8,6 +8,7 @@ before any SQL reaches the validator.
 
 from __future__ import annotations
 
+import json
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
@@ -59,9 +60,9 @@ _OUTPUT_ADAPTER: TypeAdapter[SqlAnswer | Clarification] = TypeAdapter(ModelOutpu
 def parse_output(raw: str) -> SqlAnswer | Clarification:
     """Extract and validate the JSON object from a model reply.
 
-    Models sometimes add prose or code fences around JSON. We take the span
-    from the first ``{`` to the last ``}`` and parse that. Anything else
-    fails loudly.
+    A reply without a ``type`` key is treated as SQL, because that is the
+    common case and older replies omit it. A reply with ``type`` set to
+    ``clarification`` is parsed as a clarification.
 
     Args:
         raw: The model's full reply text.
@@ -77,6 +78,16 @@ def parse_output(raw: str) -> SqlAnswer | Clarification:
     if start == -1 or end <= start:
         raise GenerationError("no JSON object found in model response")
     try:
-        return _OUTPUT_ADAPTER.validate_json(raw[start : end + 1])
+        payload = json.loads(raw[start : end + 1])
+    except json.JSONDecodeError as exc:
+        raise GenerationError(f"model output is not valid JSON: {exc}") from exc
+    if not isinstance(payload, dict):
+        raise GenerationError("model output is not a JSON object")
+    if "type" not in payload:
+        payload["type"] = "sql"
+    try:
+        if payload["type"] == "clarification":
+            return Clarification.model_validate(payload)
+        return SqlAnswer.model_validate(payload)
     except PydanticValidationError as exc:
         raise GenerationError(f"model output failed schema validation: {exc}") from exc
