@@ -7,7 +7,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from querylens.app import make_graph
+from querylens.app import make_cache, make_graph
 from querylens.config import Settings, load_settings
 from querylens.llm import LLMError, build_llm
 from querylens.pipeline.graph import Answer, answer
@@ -63,11 +63,14 @@ def _ask(settings: Settings, question: str, db: str) -> int:
         known = ", ".join(settings.databases)
         print(f"unknown database {db!r}; known: {known}", file=sys.stderr)
         return 1
+
+    cache = make_cache(settings.redis_url, db)
     graph = make_graph(
         dsn=settings.databases[db],
         llm=build_llm(settings.provider, settings.model),
         policy=settings.policy,
         sample_allowlist=settings.sample_allowlist,
+        cache=cache,
     )
     result = answer(graph, question)
     print_answer(result)

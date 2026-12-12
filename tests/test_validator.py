@@ -154,3 +154,17 @@ def test_policy_changes_the_outcome() -> None:
     strict = Policy(allowed_tables=frozenset({"regions"}))
     with pytest.raises(ValidationError):
         validate("SELECT COUNT(*) FROM orders", strict)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT NOW()",
+        "SELECT CURRENT_DATE",
+        "SELECT * FROM orders WHERE order_date > CURRENT_TIMESTAMP - INTERVAL '30 days'",
+    ],
+)
+def test_clock_functions_are_refused(sql: str) -> None:
+    """Relative dates must come from the reference date, so output is reproducible."""
+    with pytest.raises(ValidationError):
+        validate(sql)

@@ -17,5 +17,28 @@ services:
       timeout: 3s
       retries: 20
 
+  redis:
+    image: redis:7
+    container_name: querylens-redis
+    ports:
+      - "6380:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  seed:
+    image: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+    depends_on:
+      postgres:
+        condition: service_healthy
+    working_dir: /app
+    volumes:
+      - ../../:/app
+    environment:
+      QUERYLENS_SAMPLE_DSN: postgresql://querylens:querylens@postgres:5432/sample_business
+    command: ["uv", "run", "python", "-m", "querylens.seed.generate"]
+
 volumes:
   sample_pgdata:
