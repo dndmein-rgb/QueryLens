@@ -46,6 +46,34 @@ FORBIDDEN_NODES: tuple[type, ...] = tuple(
     cls for name in _FORBIDDEN_NODE_NAMES if (cls := getattr(exp, name, None)) is not None
 )
 
+CLOCK_NODES: tuple[type, ...] = tuple(
+    cls
+    for name in ("CurrentDate", "CurrentTimestamp", "CurrentTime", "CurrentDatetime")
+    if (cls := getattr(exp, name, None)) is not None
+)
+
+OPERATOR_NODES: tuple[type, ...] = tuple(
+    cls
+    for name in (
+        "And",
+        "Or",
+        "Not",
+        "EQ",
+        "NEQ",
+        "GT",
+        "GTE",
+        "LT",
+        "LTE",
+        "Is",
+        "Like",
+        "ILike",
+        "Between",
+        "In",
+        "Exists",
+    )
+    if (cls := getattr(exp, name, None)) is not None
+)
+
 
 @dataclass(frozen=True)
 class ValidatedQuery:
@@ -94,8 +122,8 @@ def _child_expressions(value: object) -> list[Expression]:
 def _collect_table_refs(node: Expression, visible: frozenset[str]) -> list[TableRef]:
     """Walk the AST, tracking which CTE names are visible at each point.
 
-    Non-recursive WITH: each CTE body sees earlier CTEs in the same WITH.
-    WITH RECURSIVE: a CTE body also sees itself. The main body sees all CTEs.
+    A CTE name is visible to a table reference when the reference is unqualified
+    and the name was defined by a WITH clause that encloses the reference.
     """
     if isinstance(node, exp.Table):
         name = node.name.lower()
@@ -113,9 +141,7 @@ def _collect_table_refs(node: Expression, visible: frozenset[str]) -> list[Table
         for cte in with_clause.expressions:
             alias = cte.alias.lower()
             body_scope = (scope | {alias}) if recursive else scope
-            body = cte.this
-            if isinstance(body, Expression):
-                refs.extend(_collect_table_refs(body, body_scope))
+            refs.extend(_collect_table_refs(cte.this, body_scope))
             scope = scope | {alias}
 
     for key, value in node.args.items():
@@ -174,6 +200,12 @@ def validate(sql_text: str, policy: Policy | None = None) -> ValidatedQuery:
             RuleCode.FORBIDDEN_NODE,
             f"{type(forbidden).__name__} is not allowed inside a query",
         )
+    clock = next(tree.find_all(*CLOCK_NODES), None)
+    if clock is not None:
+        raise ValidationError(
+            RuleCode.FUNCTION_DENIED,
+            "clock functions are not allowed; use the reference date instead",
+        )
 
     for cte in tree.find_all(exp.CTE):
         alias = cte.alias.lower()
@@ -206,6 +238,8 @@ def validate(sql_text: str, policy: Policy | None = None) -> ValidatedQuery:
 
     functions: set[str] = set()
     for func in tree.find_all(exp.Func):
+        if isinstance(func, OPERATOR_NODES):
+            continue
         name = _function_name(func)
         if name in policy.denied_functions:
             raise ValidationError(RuleCode.FUNCTION_DENIED, f"function {name!r} is denied")
