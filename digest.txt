@@ -5,6 +5,9 @@ Directory structure:
     ├── uv.lock
     ├── .pre-commit-config.yaml
     ├── .python-version
+    ├── evals/
+    │   └── gold/
+    │       └── phase1.jsonl
     ├── infra/
     │   ├── docker/
     │   │   ├── docker-compose.yml
@@ -14,9 +17,6 @@ Directory structure:
     │   └── seed/
     │       └── ground_truth.json
     ├── src/
-    │   ├── evals/
-    │   │   └── gold/
-    │   │       └── phase1.jsonl
     │   └── querylens/
     │       ├── __init__.py
     │       ├── api.py
@@ -29,8 +29,10 @@ Directory structure:
     │       │   ├── gold.py
     │       │   └── runner.py
     │       ├── pipeline/
+    │       │   ├── feedback.py
     │       │   ├── graph.py
     │       │   ├── output.py
+    │       │   ├── policy.py
     │       │   └── prompt.py
     │       ├── safety/
     │       │   ├── __init__.py
@@ -49,15 +51,21 @@ Directory structure:
     ├── tests/
     │   ├── conftest.py
     │   ├── test_api.py
+    │   ├── test_cache.py
+    │   ├── test_cli.py
     │   ├── test_compare.py
+    │   ├── test_cost_calibration.py
     │   ├── test_db.py
+    │   ├── test_eval_harness.py
     │   ├── test_executor.py
     │   ├── test_generate.py
     │   ├── test_gold.py
     │   ├── test_introspect.py
     │   ├── test_llm.py
     │   ├── test_pipeline.py
+    │   ├── test_retry.py
     │   ├── test_schema.py
+    │   ├── test_seed_ground_truth.py
     │   └── test_validator.py
     └── .github/
         └── workflows/
@@ -87,6 +95,7 @@ dependencies = [
     "langgraph>=1.3.1",
     "psycopg[binary]>=3.2",
     "pydantic>=2.14.4",
+    "redis>=8.2.0",
     "sqlglot>=30.40.0",
     "uvicorn>=0.56.0",
 ]
@@ -1397,6 +1406,7 @@ dependencies = [
     { name = "langgraph" },
     { name = "psycopg", extra = ["binary"] },
     { name = "pydantic" },
+    { name = "redis" },
     { name = "sqlglot" },
     { name = "uvicorn" },
 ]
@@ -1420,6 +1430,7 @@ requires-dist = [
     { name = "langgraph", specifier = ">=1.3.1" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2" },
     { name = "pydantic", specifier = ">=2.14.4" },
+    { name = "redis", specifier = ">=8.2.0" },
     { name = "sqlglot", specifier = ">=30.40.0" },
     { name = "uvicorn", specifier = ">=0.56.0" },
 ]
@@ -1431,6 +1442,15 @@ dev = [
     { name = "pyright", specifier = ">=1.1" },
     { name = "pytest", specifier = ">=8.0" },
     { name = "ruff", specifier = ">=0.6" },
+]
+
+[[package]]
+name = "redis"
+version = "8.2.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/10/8a/408dd829367bb62972bd5d91bd8cc283c24c8344f80a880d4b3901ce43fd/redis-8.2.0.tar.gz", hash = "sha256:58b1493d83ba8f0e3ffe6bd781194ca5c01c91267ae03d29c1087b0b3c7d79c9", size = 5809579, upload-time = "2026-11-23T08:31:56.692Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/ea/8f/98458650cca985032598a59caca0641e7889cf4d536dc12dc032bef7df47/redis-8.2.0-py3-none-any.whl", hash = "sha256:4ff649f10fae5e7e97798fb2a84e84a0a66e98310d75cad2b5a572ce0f9f15a7", size = 732892, upload-time = "2026-11-23T08:31:55.011Z" },
 ]
 
 [[package]]
@@ -2022,7 +2042,7 @@ FILE: .pre-commit-config.yaml
 ================================================
 repos:
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.6.9
+    rev: v0.17.6
     hooks:
       - id: ruff
         args: [--fix]
@@ -2032,8 +2052,44 @@ repos:
 ================================================
 FILE: .python-version
 ================================================
-3.13
+3.12
 
+
+
+================================================
+FILE: evals/gold/phase1.jsonl
+================================================
+{"id":"count-customers","category":"easy","question":"How many customers are there?","reference_sql":"SELECT COUNT(*) AS n FROM customers"}
+{"id":"region-names","category":"easy","question":"List the region names.","reference_sql":"SELECT name FROM regions"}
+{"id":"active-products","category":"easy","question":"How many products are active?","reference_sql":"SELECT COUNT(*) AS n FROM products WHERE is_active = TRUE"}
+{"id":"premium-customers","category":"easy","question":"How many premium customers are there?","reference_sql":"SELECT COUNT(*) AS n FROM customers WHERE tier = 'premium'"}
+{"id":"payments-2025","category":"date_range","question":"What is the total of all payments in 2025?","reference_sql":"SELECT SUM(amount) AS total FROM payments WHERE paid_at >= '2025-01-01' AND paid_at < '2026-01-01'"}
+{"id":"revenue-by-month-2025","category":"date_range","ordered":true,"question":"What was revenue by month in 2025?","reference_sql":"SELECT DATE_TRUNC('month', paid_at) AS month, SUM(amount) AS revenue FROM payments WHERE paid_at >= '2025-01-01' AND paid_at < '2026-01-01' GROUP BY 1 ORDER BY 1"}
+{"id":"orders-by-month-2026","category":"date_range","ordered":true,"question":"How many orders were placed each month in 2026?","reference_sql":"SELECT DATE_TRUNC('month', order_date) AS month, COUNT(*) AS orders FROM orders WHERE order_date >= '2026-01-01' AND order_date < '2026-07-01' GROUP BY 1 ORDER BY 1"}
+{"id":"orders-march-2026","category":"date_range","question":"How many orders were placed in March 2026?","reference_sql":"SELECT COUNT(*) AS n FROM orders WHERE order_date >= '2026-03-01' AND order_date < '2026-04-01'"}
+{"id":"cancelled-count","category":"trap","question":"How many orders were cancelled?","reference_sql":"SELECT COUNT(*) AS n FROM orders WHERE status = 'cancelled'"}
+{"id":"cancelled-with-payment","category":"trap","question":"How many cancelled orders have a payment?","reference_sql":"SELECT COUNT(*) AS n FROM orders o JOIN payments p ON p.order_id = o.id WHERE o.status = 'cancelled'"}
+{"id":"revenue-excluding-cancelled","category":"trap","question":"What is total revenue, excluding cancelled orders?","reference_sql":"SELECT SUM(p.amount) AS total FROM payments p JOIN orders o ON o.id = p.order_id WHERE o.status <> 'cancelled'"}
+{"id":"orders-by-status","category":"easy","question":"How many orders are in each status?","reference_sql":"SELECT status, COUNT(*) AS n FROM orders GROUP BY status"}
+{"id":"orders-by-channel","category":"easy","question":"How many orders came from each channel?","reference_sql":"SELECT channel, COUNT(*) AS n FROM orders GROUP BY channel"}
+{"id":"orders-by-sales-region","category":"ambiguity","question":"How many orders were placed in each region?","reference_sql":"SELECT r.name AS region, COUNT(*) AS n FROM orders o JOIN regions r ON r.id = o.region_id GROUP BY r.name"}
+{"id":"customers-by-home-region","category":"ambiguity","question":"How many customers live in each region?","reference_sql":"SELECT r.name AS region, COUNT(*) AS n FROM customers c JOIN regions r ON r.id = c.region_id GROUP BY r.name"}
+{"id":"west-orders-total","category":"join","question":"How many orders were placed in the West region?","reference_sql":"SELECT COUNT(*) AS n FROM orders o JOIN regions r ON r.id = o.region_id WHERE r.name = 'West'"}
+{"id":"west-revenue-2026","category":"join","question":"What was West region revenue in 2026?","reference_sql":"SELECT SUM(p.amount) AS total FROM payments p JOIN orders o ON o.id = p.order_id JOIN regions r ON r.id = o.region_id WHERE r.name = 'West' AND p.paid_at >= '2026-01-01' AND p.paid_at < '2027-01-01'"}
+{"id":"orders-by-tier","category":"join","question":"How many orders did each customer tier place?","reference_sql":"SELECT c.tier, COUNT(*) AS n FROM orders o JOIN customers c ON c.id = o.customer_id GROUP BY c.tier"}
+{"id":"avg-payment","category":"aggregate","question":"What is the average payment amount?","reference_sql":"SELECT AVG(amount) AS avg_amount FROM payments"}
+{"id":"payment-methods","category":"easy","question":"How many payments used each method?","reference_sql":"SELECT method, COUNT(*) AS n FROM payments GROUP BY method"}
+{"id":"returns-by-reason","category":"easy","question":"How many units were returned for each reason?","reference_sql":"SELECT reason, SUM(quantity) AS units FROM returns GROUP BY reason"}
+{"id":"returns-2026","category":"date_range","question":"How many return records were created in 2026?","reference_sql":"SELECT COUNT(*) AS n FROM returns WHERE returned_at >= '2026-01-01' AND returned_at < '2027-01-01'"}
+{"id":"products-per-category","category":"anti_join","question":"How many products are in each category, including empty categories?","reference_sql":"SELECT c.name AS category, COUNT(p.id) AS products FROM categories c LEFT JOIN products p ON p.category_id = c.id GROUP BY c.name"}
+{"id":"customers-no-orders","category":"anti_join","question":"How many customers have never placed an order?","reference_sql":"SELECT COUNT(*) AS n FROM customers c WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id)"}
+{"id":"lapsed-customers","category":"anti_join","question":"How many customers have not ordered since before October 2025?","reference_sql":"SELECT COUNT(*) AS n FROM (SELECT customer_id FROM orders GROUP BY customer_id HAVING MAX(order_date) < '2025-10-01') AS lapsed"}
+{"id":"top-products-units","category":"aggregate","question":"Which five products sold the most units?","reference_sql":"SELECT p.name, SUM(oi.quantity) AS units FROM order_items oi JOIN products p ON p.id = oi.product_id GROUP BY p.id, p.name ORDER BY units DESC, p.id LIMIT 5"}
+{"id":"suppliers-by-country","category":"easy","question":"How many suppliers are in each country?","reference_sql":"SELECT country, COUNT(*) AS n FROM suppliers GROUP BY country"}
+{"id":"customers-signed-2025","category":"date_range","question":"How many customers signed up in 2025?","reference_sql":"SELECT COUNT(*) AS n FROM customers WHERE signup_date >= '2025-01-01' AND signup_date < '2026-01-01'"}
+{"id":"discounted-items","category":"aggregate","question":"How many order items had a discount?","reference_sql":"SELECT COUNT(*) AS n FROM order_items WHERE discount > 0"}
+{"id":"avg-units-per-item","category":"aggregate","question":"What is the average quantity per order item?","reference_sql":"SELECT AVG(quantity) AS avg_units FROM order_items"}
+{"id":"customers-signed-since-2023-coincidence","category":"coincidence","question":"How many customers signed up on or after 2023-01-01?","reference_sql":"SELECT COUNT(*) AS n FROM customers WHERE signup_date >= '2023-01-01'"}
 
 
 ================================================
@@ -2057,6 +2113,29 @@ services:
       interval: 2s
       timeout: 3s
       retries: 20
+
+  redis:
+    image: redis:7
+    container_name: querylens-redis
+    ports:
+      - "6380:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  seed:
+    image: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+    depends_on:
+      postgres:
+        condition: service_healthy
+    working_dir: /app
+    volumes:
+      - ../../:/app
+    environment:
+      QUERYLENS_SAMPLE_DSN: postgresql://querylens:querylens@postgres:5432/sample_business
+    command: ["uv", "run", "python", "-m", "querylens.seed.generate"]
 
 volumes:
   sample_pgdata:
@@ -2214,41 +2293,6 @@ FILE: infra/seed/ground_truth.json
 
 
 ================================================
-FILE: src/evals/gold/phase1.jsonl
-================================================
-{"id":"count-customers","category":"easy","question":"How many customers are there?","reference_sql":"SELECT COUNT(*) AS n FROM customers"}
-{"id":"region-names","category":"easy","question":"List the region names.","reference_sql":"SELECT name FROM regions"}
-{"id":"active-products","category":"easy","question":"How many products are active?","reference_sql":"SELECT COUNT(*) AS n FROM products WHERE is_active = TRUE"}
-{"id":"premium-customers","category":"easy","question":"How many premium customers are there?","reference_sql":"SELECT COUNT(*) AS n FROM customers WHERE tier = 'premium'"}
-{"id":"payments-2025","category":"date_range","question":"What is the total of all payments in 2025?","reference_sql":"SELECT SUM(amount) AS total FROM payments WHERE paid_at >= '2025-01-01' AND paid_at < '2026-01-01'"}
-{"id":"revenue-by-month-2025","category":"date_range","ordered":true,"question":"What was revenue by month in 2025?","reference_sql":"SELECT DATE_TRUNC('month', paid_at) AS month, SUM(amount) AS revenue FROM payments WHERE paid_at >= '2025-01-01' AND paid_at < '2026-01-01' GROUP BY 1 ORDER BY 1"}
-{"id":"orders-by-month-2026","category":"date_range","ordered":true,"question":"How many orders were placed each month in 2026?","reference_sql":"SELECT DATE_TRUNC('month', order_date) AS month, COUNT(*) AS orders FROM orders WHERE order_date >= '2026-01-01' AND order_date < '2026-07-01' GROUP BY 1 ORDER BY 1"}
-{"id":"orders-march-2026","category":"date_range","question":"How many orders were placed in March 2026?","reference_sql":"SELECT COUNT(*) AS n FROM orders WHERE order_date >= '2026-03-01' AND order_date < '2026-04-01'"}
-{"id":"cancelled-count","category":"trap","question":"How many orders were cancelled?","reference_sql":"SELECT COUNT(*) AS n FROM orders WHERE status = 'cancelled'"}
-{"id":"cancelled-with-payment","category":"trap","question":"How many cancelled orders have a payment?","reference_sql":"SELECT COUNT(*) AS n FROM orders o JOIN payments p ON p.order_id = o.id WHERE o.status = 'cancelled'"}
-{"id":"revenue-excluding-cancelled","category":"trap","question":"What is total revenue, excluding cancelled orders?","reference_sql":"SELECT SUM(p.amount) AS total FROM payments p JOIN orders o ON o.id = p.order_id WHERE o.status <> 'cancelled'"}
-{"id":"orders-by-status","category":"easy","question":"How many orders are in each status?","reference_sql":"SELECT status, COUNT(*) AS n FROM orders GROUP BY status"}
-{"id":"orders-by-channel","category":"easy","question":"How many orders came from each channel?","reference_sql":"SELECT channel, COUNT(*) AS n FROM orders GROUP BY channel"}
-{"id":"orders-by-sales-region","category":"ambiguity","question":"How many orders were placed in each region?","reference_sql":"SELECT r.name AS region, COUNT(*) AS n FROM orders o JOIN regions r ON r.id = o.region_id GROUP BY r.name"}
-{"id":"customers-by-home-region","category":"ambiguity","question":"How many customers live in each region?","reference_sql":"SELECT r.name AS region, COUNT(*) AS n FROM customers c JOIN regions r ON r.id = c.region_id GROUP BY r.name"}
-{"id":"west-orders-total","category":"join","question":"How many orders were placed in the West region?","reference_sql":"SELECT COUNT(*) AS n FROM orders o JOIN regions r ON r.id = o.region_id WHERE r.name = 'West'"}
-{"id":"west-revenue-2026","category":"join","question":"What was West region revenue in 2026?","reference_sql":"SELECT SUM(p.amount) AS total FROM payments p JOIN orders o ON o.id = p.order_id JOIN regions r ON r.id = o.region_id WHERE r.name = 'West' AND p.paid_at >= '2026-01-01' AND p.paid_at < '2027-01-01'"}
-{"id":"orders-by-tier","category":"join","question":"How many orders did each customer tier place?","reference_sql":"SELECT c.tier, COUNT(*) AS n FROM orders o JOIN customers c ON c.id = o.customer_id GROUP BY c.tier"}
-{"id":"avg-payment","category":"aggregate","question":"What is the average payment amount?","reference_sql":"SELECT AVG(amount) AS avg_amount FROM payments"}
-{"id":"payment-methods","category":"easy","question":"How many payments used each method?","reference_sql":"SELECT method, COUNT(*) AS n FROM payments GROUP BY method"}
-{"id":"returns-by-reason","category":"easy","question":"How many units were returned for each reason?","reference_sql":"SELECT reason, SUM(quantity) AS units FROM returns GROUP BY reason"}
-{"id":"returns-2026","category":"date_range","question":"How many return records were created in 2026?","reference_sql":"SELECT COUNT(*) AS n FROM returns WHERE returned_at >= '2026-01-01' AND returned_at < '2027-01-01'"}
-{"id":"products-per-category","category":"anti_join","question":"How many products are in each category, including empty categories?","reference_sql":"SELECT c.name AS category, COUNT(p.id) AS products FROM categories c LEFT JOIN products p ON p.category_id = c.id GROUP BY c.name"}
-{"id":"customers-no-orders","category":"anti_join","question":"How many customers have never placed an order?","reference_sql":"SELECT COUNT(*) AS n FROM customers c WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id)"}
-{"id":"lapsed-customers","category":"anti_join","question":"How many customers have not ordered since before October 2025?","reference_sql":"SELECT COUNT(*) AS n FROM (SELECT customer_id FROM orders GROUP BY customer_id HAVING MAX(order_date) < '2025-10-01') AS lapsed"}
-{"id":"top-products-units","category":"aggregate","question":"Which five products sold the most units?","reference_sql":"SELECT p.name, SUM(oi.quantity) AS units FROM order_items oi JOIN products p ON p.id = oi.product_id GROUP BY p.id, p.name ORDER BY units DESC, p.id LIMIT 5"}
-{"id":"suppliers-by-country","category":"easy","question":"How many suppliers are in each country?","reference_sql":"SELECT country, COUNT(*) AS n FROM suppliers GROUP BY country"}
-{"id":"customers-signed-2025","category":"date_range","question":"How many customers signed up in 2025?","reference_sql":"SELECT COUNT(*) AS n FROM customers WHERE signup_date >= '2025-01-01' AND signup_date < '2026-01-01'"}
-{"id":"discounted-items","category":"aggregate","question":"How many order items had a discount?","reference_sql":"SELECT COUNT(*) AS n FROM order_items WHERE discount > 0"}
-{"id":"avg-units-per-item","category":"aggregate","question":"What is the average quantity per order item?","reference_sql":"SELECT AVG(quantity) AS avg_units FROM order_items"}
-
-
-================================================
 FILE: src/querylens/__init__.py
 ================================================
 def main() -> None:
@@ -2265,21 +2309,23 @@ Run it with::
 
     uv run uvicorn querylens.api:create_app --factory --reload
 
-The factory form lets tests inject a scripted LLM and a stub schema loader.
+Pipelines are built on first use, not at startup. A bad database address then
+fails one request with a clear error, instead of crashing the whole app.
 """
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from querylens.app import make_graph
+from querylens.app import make_cache, make_graph
 from querylens.config import Settings, load_settings
 from querylens.llm import LLM, build_llm
-from querylens.pipeline.graph import answer
+from querylens.pipeline.graph import PipelineGraph, answer
 
 
 class QueryRequest(BaseModel):
@@ -2323,30 +2369,43 @@ def create_app(
     Args:
         settings: Runtime settings. Defaults to `load_settings()`.
         llm: The model interface. Defaults to the configured provider.
-        schema_loader: Optional override for schema loading, used in tests.
+        schema_loader: Optional schema override, used in tests.
 
     Returns:
-        A configured FastAPI app with one compiled pipeline per database.
+        A configured FastAPI app. Pipelines are created per database on demand.
     """
-    settings = settings or load_settings()
-    llm = llm or build_llm(settings.provider, settings.model)
-    graphs = {
-        name: make_graph(
-            dsn=dsn,
-            llm=llm,
-            policy=settings.policy,
-            sample_allowlist=settings.sample_allowlist,
-            schema_loader=schema_loader,
-        )
-        for name, dsn in settings.databases.items()
-    }
+    cfg = settings or load_settings()
+    model: LLM = llm or build_llm(cfg.provider, cfg.model)
+
+    graphs: dict[str, PipelineGraph] = {}
+    lock = threading.Lock()
+
+    def graph_for(database_id: str) -> PipelineGraph | None:
+        """Return the pipeline for a database, building it on first use."""
+        dsn = cfg.databases.get(database_id)
+
+        if dsn is None:
+            return None
+        with lock:
+            graph = graphs.get(database_id)
+            if graph is None:
+                graph = make_graph(
+                    dsn=dsn,
+                    llm=model,
+                    policy=cfg.policy,
+                    sample_allowlist=cfg.sample_allowlist,
+                    schema_loader=schema_loader,
+                    cache=make_cache(cfg.redis_url, database_id),
+                )
+                graphs[database_id] = graph
+            return graph
 
     app = FastAPI(title="QueryLens", version="0.1.0")
 
     @app.post("/query", response_model=QueryResponse)
     def query(req: QueryRequest) -> QueryResponse:
         """Answer a question. Failures are returned in the body with an error category."""
-        graph = graphs.get(req.database_id)
+        graph = graph_for(req.database_id)
         if graph is None:
             raise HTTPException(
                 status_code=404,
@@ -2379,25 +2438,44 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 
+import redis
+
 from querylens.llm import LLM
 from querylens.pipeline.graph import PipelineDeps, PipelineGraph, build_graph
+from querylens.pipeline.policy import RetryPolicy
 from querylens.safety.policy import Policy
+from querylens.schema.cache import SchemaCache
 from querylens.schema.introspect import introspect
 from querylens.schema.serialize import render_schema
+
+
+def make_cache(redis_url: str | None, database: str) -> SchemaCache | None:
+    """Build a Redis-backed cache, or None when no Redis URL is configured.
+
+    Args:
+        redis_url: Connection URL such as redis://localhost:6380/0.
+        database: The database id used in keys.
+
+    Returns:
+        A cache, or None to run without one.
+    """
+    if not redis_url:
+        return None
+    client = redis.Redis.from_url(redis_url, decode_responses=True)
+    return SchemaCache(store=client, database=database)
 
 
 def make_schema_loader(
     dsn: str,
     sample_allowlist: Iterable[tuple[str, str]] = (),
+    cache: SchemaCache | None = None,
 ) -> Callable[[], str]:
-    """Return a function that renders the schema, reading the database once.
-
-    The result is memoized for the life of the loader. Phase 2 replaces this
-    with the Redis cache keyed by `cache_key`.
+    """Return a function that renders the schema, through the cache when one is given.
 
     Args:
         dsn: Connection string for introspection.
         sample_allowlist: Columns whose values may be sampled into the prompt.
+        cache: Optional Redis-backed cache for rendered text.
 
     Returns:
         A zero-argument function returning the rendered schema text.
@@ -2406,6 +2484,11 @@ def make_schema_loader(
     memo: dict[str, str] = {}
 
     def load() -> str:
+        if cache is not None:
+            return cache.get_or_render(
+                introspect(dsn, sample_allowlist=allowlist),
+                render_schema,
+            )
         if "text" not in memo:
             memo["text"] = render_schema(introspect(dsn, sample_allowlist=allowlist))
         return memo["text"]
@@ -2420,6 +2503,8 @@ def make_graph(
     policy: Policy | None = None,
     sample_allowlist: Iterable[tuple[str, str]] = (),
     schema_loader: Callable[[], str] | None = None,
+    cache: SchemaCache | None = None,
+    retry: RetryPolicy | None = None,
 ) -> PipelineGraph:
     """Build a ready-to-use pipeline for one database.
 
@@ -2429,12 +2514,20 @@ def make_graph(
         policy: Safety limits. Defaults to `Policy()`.
         sample_allowlist: Columns that may be sampled into the prompt.
         schema_loader: Overrides schema loading. Tests use this to avoid a database.
+        cache: Optional cache for rendered schema text.
+        retry: Correction-loop limits. Defaults to `RetryPolicy()`.
 
     Returns:
         A compiled LangGraph pipeline.
     """
-    loader = schema_loader or make_schema_loader(dsn, sample_allowlist)
-    deps = PipelineDeps(llm=llm, load_schema=loader, dsn=dsn, policy=policy or Policy())
+    loader = schema_loader or make_schema_loader(dsn, sample_allowlist, cache)
+    deps = PipelineDeps(
+        llm=llm,
+        load_schema=loader,
+        dsn=dsn,
+        policy=policy or Policy(),
+        retry=retry or RetryPolicy(),
+    )
     return build_graph(deps)
 
 
@@ -2451,7 +2544,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from querylens.app import make_graph
+from querylens.app import make_cache, make_graph
 from querylens.config import Settings, load_settings
 from querylens.llm import LLMError, build_llm
 from querylens.pipeline.graph import Answer, answer
@@ -2507,11 +2600,14 @@ def _ask(settings: Settings, question: str, db: str) -> int:
         known = ", ".join(settings.databases)
         print(f"unknown database {db!r}; known: {known}", file=sys.stderr)
         return 1
+
+    cache = make_cache(settings.redis_url, db)
     graph = make_graph(
         dsn=settings.databases[db],
         llm=build_llm(settings.provider, settings.model),
         policy=settings.policy,
         sample_allowlist=settings.sample_allowlist,
+        cache=cache,
     )
     result = answer(graph, question)
     print_answer(result)
@@ -2633,6 +2729,7 @@ class Settings:
     policy: Policy = field(default_factory=Policy)
     sample_allowlist: tuple[tuple[str, str], ...] = DEFAULT_SAMPLE_ALLOWLIST
     eval_delay_s: float = 0.0
+    redis_url: str | None = None
 
 
 def _parse_provider(raw: str) -> Provider:
@@ -2699,6 +2796,7 @@ def load_settings() -> Settings:
         model=os.environ.get("QUERYLENS_MODEL", DEFAULT_MODELS[provider]),
         databases={"sample": ro_dsn},
         eval_delay_s=_parse_delay(os.environ.get("QUERYLENS_EVAL_DELAY_S", "0")),
+        redis_url=os.environ.get("QUERYLENS_REDIS_URL") or None,
     )
 
 
@@ -3271,6 +3369,39 @@ def current_git_rev() -> str:
 
 
 ================================================
+FILE: src/querylens/pipeline/feedback.py
+================================================
+"""Build the feedback message that tells the model what went wrong."""
+
+from __future__ import annotations
+
+
+def correction_message(category: str, failed_sql: str | None, detail: str) -> str:
+    """Describe a failed attempt so the model can fix it.
+
+    Args:
+        category: The error category of the failure.
+        failed_sql: The SQL that failed, if any was produced.
+        detail: The error text from the failing stage.
+
+    Returns:
+        A short instruction appended to the next user prompt.
+    """
+    if category == "cost":
+        hint = "The query is too expensive. Add a tighter date range or a filter."
+    elif category == "validation":
+        hint = "The query broke a safety rule. Use only SELECT on the listed tables."
+    elif category == "generation":
+        hint = "Return only the JSON object with sql, explanation, and assumptions."
+    else:
+        hint = "The database rejected the query. Fix the error and keep the same intent."
+
+    sql_part = f"\nPrevious SQL:\n{failed_sql}" if failed_sql else ""
+    return f"Your previous attempt failed.\n{hint}\nError: {detail}{sql_part}"
+
+
+
+================================================
 FILE: src/querylens/pipeline/graph.py
 ================================================
 """The LangGraph workflow: load schema, generate, validate, execute, format.
@@ -3283,7 +3414,7 @@ last. There are no loops in Phase 1.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date
 from time import perf_counter
 from typing import Any, TypedDict
@@ -3292,7 +3423,9 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
 from querylens.llm import LLM
+from querylens.pipeline.feedback import correction_message
 from querylens.pipeline.output import GeneratedQuery, GenerationError, parse_generated
+from querylens.pipeline.policy import RetryPolicy
 from querylens.pipeline.prompt import SYSTEM_PROMPT, build_user_prompt
 from querylens.safety.errors import ExecutionError, ValidationError
 from querylens.safety.executor import QueryResult, run_query
@@ -3302,11 +3435,7 @@ from querylens.safety.validator import validate as validate_sql
 
 
 class PipelineState(TypedDict, total=False):
-    """The shared state that flows through the graph.
-
-    Keys are optional because each node adds its own. A node that fails
-    leaves later keys unset, which format reads with .get().
-    """
+    """Shared state for one question. Keys are optional because nodes add them as they run."""
 
     question: str
     today: date
@@ -3316,8 +3445,26 @@ class PipelineState(TypedDict, total=False):
     result: QueryResult
     error: str
     error_category: str
+    failed_sql: str | None
     tokens: int
+    attempts: int
+    attempt_log: list[AttemptRecord]
     answer: Answer
+
+
+@dataclass(frozen=True)
+class AttemptRecord:
+    """One generation attempt, kept for the eval report.
+
+    Attributes:
+        number: 1-based attempt number.
+        error_category: Why the attempt failed, or None if it succeeded.
+        tokens: Tokens spent on this attempt.
+    """
+
+    number: int
+    error_category: str | None
+    tokens: int
 
 
 @dataclass(frozen=True)
@@ -3335,6 +3482,8 @@ class Answer:
     error_category: str | None
     tokens: int
     latency_ms: float
+    attempts: int = 1
+    attempt_log: tuple[AttemptRecord, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -3345,18 +3494,16 @@ class PipelineDeps:
     load_schema: Callable[[], str]
     dsn: str
     policy: Policy
+    retry: RetryPolicy = field(default_factory=RetryPolicy)
 
 
-#: The compiled pipeline type, with all four LangGraph generics spelled out.
-#: Using one alias everywhere avoids partially unknown types.
 PipelineGraph = CompiledStateGraph[PipelineState, None, PipelineState, PipelineState]
 
 
 def build_graph(deps: PipelineDeps) -> PipelineGraph:
-    """Construct and compile the Phase 1 pipeline."""
+    """Construct and compile the pipeline with a bounded correction loop."""
 
     def load_schema(state: PipelineState) -> dict[str, Any]:
-        """Fetch the schema text the prompt needs."""
         try:
             schema_text = deps.load_schema()
         except Exception as exc:
@@ -3364,85 +3511,87 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
                 "error": f"Failed to load database schema: {exc}",
                 "error_category": "database",
             }
-
-        return {"schema_text": schema_text}
+        return {"schema_text": schema_text, "attempts": 0, "attempt_log": []}
 
     def generate(state: PipelineState) -> dict[str, Any]:
-        """Ask the model for SQL and parse the structured reply."""
         question = state.get("question")
         today = state.get("today")
         schema_text = state.get("schema_text")
-
         if question is None or today is None or schema_text is None:
-            return {
-                "error": "Missing required input for SQL generation",
-                "error_category": "generation",
-            }
+            return {"error": "Missing required input", "error_category": "generation"}
+
+        attempt = state.get("attempts", 0) + 1
+        correction = None
+        error = state.get("error")
+        error_category = state.get("error_category")
+
+        if error and error_category and attempt > 1:
+            correction = correction_message(
+                error_category,
+                state.get("failed_sql"),
+                error,
+            )
 
         tokens = 0
-
         try:
-            user = build_user_prompt(question, schema_text, today)
+            user = build_user_prompt(question, schema_text, today, correction)
             response = deps.llm.complete(SYSTEM_PROMPT, user)
             tokens = response.input_tokens + response.output_tokens
             generated = parse_generated(response.text)
-
         except GenerationError as exc:
-            return {
-                "error": str(exc),
-                "error_category": "generation",
-                "tokens": tokens,
-            }
-
+            return _failed_attempt(state, attempt, "generation", str(exc), None, tokens)
         except Exception as exc:
-            return {
-                "error": f"LLM generation failed: {exc}",
-                "error_category": "generation",
-                "tokens": tokens,
-            }
+            return _failed_attempt(
+                state, attempt, "generation", f"LLM generation failed: {exc}", None, tokens
+            )
 
-        return {"generated": generated, "tokens": tokens}
+        return {
+            "generated": generated,
+            "attempts": attempt,
+            "tokens": state.get("tokens", 0) + tokens,
+            "error": None,
+            "error_category": None,
+            "failed_sql": None,
+        }
 
     def validate(state: PipelineState) -> dict[str, Any]:
-        """Check the generated SQL against the safety policy."""
         generated = state.get("generated")
-
         if generated is None:
-            return {
-                "error": "Generated query is missing",
-                "error_category": "validation",
-            }
-
+            return {"error": "Generated query is missing", "error_category": "validation"}
         try:
             validated = validate_sql(generated.sql, deps.policy)
         except ValidationError as exc:
-            return {"error": exc.message, "error_category": "validation"}
-
-        return {"validated": validated}
+            return _failed_attempt(
+                state, state.get("attempts", 1), "validation", exc.message, generated.sql, 0
+            )
+        return {"validated": validated, "error": None, "error_category": None}
 
     def execute(state: PipelineState) -> dict[str, Any]:
-        """Run the validated query through the executor."""
         validated = state.get("validated")
-
+        generated = state.get("generated")
         if validated is None:
-            return {
-                "error": "Validated query is missing",
-                "error_category": "database",
-            }
-
+            return {"error": "Validated query is missing", "error_category": "database"}
         try:
             result = run_query(deps.dsn, validated, deps.policy)
         except ExecutionError as exc:
-            return {"error": exc.message, "error_category": exc.category}
+            return _failed_attempt(
+                state,
+                state.get("attempts", 1),
+                exc.category,
+                exc.message,
+                generated.sql if generated else None,
+                0,
+            )
+        return {"result": result, "error": None, "error_category": None}
 
-        return {"result": result}
+    def retry(state: PipelineState) -> dict[str, Any]:
+        """Pass-through node. Routing decides whether the loop continues."""
+        return {}
 
     def format_answer(state: PipelineState) -> dict[str, Any]:
-        """Collapse the state into an Answer. Latency is filled in by answer()."""
         question = state.get("question", "")
         generated = state.get("generated")
         result = state.get("result")
-
         final_answer = Answer(
             question=question,
             sql=generated.sql if generated else None,
@@ -3455,8 +3604,9 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
             error_category=state.get("error_category"),
             tokens=state.get("tokens", 0),
             latency_ms=0.0,
+            attempts=state.get("attempts", 1),
+            attempt_log=tuple(state.get("attempt_log", [])),
         )
-
         return {"answer": final_answer}
 
     graph: StateGraph[PipelineState, None, PipelineState, PipelineState] = StateGraph(PipelineState)
@@ -3465,39 +3615,66 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
     graph.add_node("generate", generate)
     graph.add_node("validate", validate)
     graph.add_node("execute", execute)
+    graph.add_node("retry", retry)
     graph.add_node("format", format_answer)
 
     graph.add_edge(START, "load_schema")
+    graph.add_conditional_edges("load_schema", _after_load(), ["generate", "format"])
     graph.add_conditional_edges(
-        "load_schema",
-        _route_on_error("generate"),
-        ["generate", "format"],
+        "generate", _after_step("validate", deps.retry), ["validate", "retry", "format"]
     )
     graph.add_conditional_edges(
-        "generate",
-        _route_on_error("validate"),
-        ["validate", "format"],
+        "validate", _after_step("execute", deps.retry), ["execute", "retry", "format"]
     )
-    graph.add_conditional_edges(
-        "validate",
-        _route_on_error("execute"),
-        ["execute", "format"],
-    )
-    graph.add_conditional_edges(
-        "execute",
-        _route_on_error("format"),
-        ["format"],
-    )
+    graph.add_conditional_edges("execute", _after_step("format", deps.retry), ["format", "retry"])
+    graph.add_edge("retry", "generate")
     graph.add_edge("format", END)
 
     return graph.compile()
 
 
-def _route_on_error(next_node: str) -> Callable[[PipelineState], str]:
-    """Route to format when an error has been recorded."""
+def _failed_attempt(
+    state: PipelineState,
+    attempt: int,
+    category: str,
+    detail: str,
+    failed_sql: str | None,
+    tokens: int,
+) -> dict[str, Any]:
+    """Record a failure: the error, the attempt log entry, and the token count."""
+    log = list(state.get("attempt_log", []))
+    log.append(AttemptRecord(number=attempt, error_category=category, tokens=tokens))
+    return {
+        "error": detail,
+        "error_category": category,
+        "failed_sql": failed_sql,
+        "attempts": attempt,
+        "attempt_log": log,
+        "tokens": state.get("tokens", 0) + tokens,
+    }
+
+
+def _after_load() -> Callable[[PipelineState], str]:
+    def route(state: PipelineState) -> str:
+        return "format" if state.get("error") else "generate"
+
+    return route
+
+
+def _after_step(next_node: str, policy: RetryPolicy) -> Callable[[PipelineState], str]:
+    """Continue on success. On failure, retry if the policy allows, otherwise format."""
 
     def route(state: PipelineState) -> str:
-        return "format" if state.get("error") else next_node
+        if not state.get("error"):
+            return next_node
+        category = state.get("error_category", "")
+        if policy.should_retry(
+            category,
+            attempts=state.get("attempts", 1),
+            tokens=state.get("tokens", 0),
+        ):
+            return "retry"
+        return "format"
 
     return route
 
@@ -3507,34 +3684,13 @@ def answer(
     question: str,
     today: date | None = None,
 ) -> Answer:
-    """Answer one question end to end.
-
-    Args:
-        graph: A graph from build_graph.
-        question: The user's question.
-        today: Reference date. Defaults to the current date.
-
-    Returns:
-        An Answer, whether the question succeeded or failed.
-    """
+    """Answer one question end to end, including any correction attempts."""
     if not question.strip():
         raise ValueError("Question cannot be empty")
-
     started = perf_counter()
-
-    state = graph.invoke(
-        {
-            "question": question,
-            "today": today or date.today(),
-        }
-    )
-
+    state = graph.invoke({"question": question, "today": today or date.today()})
     elapsed_ms = (perf_counter() - started) * 1000
-
-    return replace(
-        state["answer"],
-        latency_ms=round(elapsed_ms, 1),
-    )
+    return replace(state["answer"], latency_ms=round(elapsed_ms, 1))
 
 
 
@@ -3598,6 +3754,69 @@ def parse_generated(raw: str) -> GeneratedQuery:
         return GeneratedQuery.model_validate_json(raw[start : end + 1])
     except PydanticValidationError as exc:
         raise GenerationError(f"model output failed schema validation: {exc}") from exc
+
+
+
+================================================
+FILE: src/querylens/pipeline/policy.py
+================================================
+"""Retry limits for the correction loop, kept as data so tests can vary them."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+
+#: Error categories that never trigger a retry.
+NON_RETRYABLE: frozenset[str] = frozenset({"timeout", "permission"})
+
+#: Categories that get one retry only, because repeating them rarely helps.
+SINGLE_RETRY: frozenset[str] = frozenset({"cost"})
+
+
+@dataclass(frozen=True)
+class RetryPolicy:
+    """Limits on the correction loop.
+
+    Attributes:
+        max_attempts: Total generation attempts per question, including the first.
+        token_budget: Total tokens allowed across all attempts for one question.
+        retryable: Categories that may trigger a retry.
+    """
+
+    max_attempts: int = 3
+    token_budget: int = 6000
+    retryable: frozenset[str] = field(
+        default_factory=lambda: frozenset(
+            {"generation", "validation", "syntax", "database", "cost"}
+        )
+    )
+
+    def __post_init__(self) -> None:
+        if self.max_attempts < 1:
+            raise ValueError("max_attempts must be at least 1")
+        if self.token_budget < 1:
+            raise ValueError("token_budget must be positive")
+
+    def should_retry(self, category: str, attempts: int, tokens: int) -> bool:
+        """Decide whether another attempt is allowed.
+
+        Args:
+            category: The error category of the last failure.
+            attempts: Attempts already made, including the one that failed.
+            tokens: Tokens spent so far across all attempts.
+
+        Returns:
+            True if another attempt is allowed under every limit.
+        """
+        if category in NON_RETRYABLE or category not in self.retryable:
+            return False
+        if attempts >= self.max_attempts:
+            return False
+        if tokens >= self.token_budget:
+            return False
+        if category in SINGLE_RETRY and attempts >= 2:
+            return False
+        return True
 
 
 
@@ -3683,23 +3902,29 @@ Examples:
 """
 
 
-def build_user_prompt(question: str, schema_text: str, today: date) -> str:
-    """Assemble the per-question message.
+def build_user_prompt(
+    question: str,
+    schema_text: str,
+    today: date,
+    correction: str | None = None,
+) -> str:
+    """Assemble the per-question message, with an optional correction from a failed attempt.
 
     Args:
         question: The user's natural-language question.
         schema_text: The rendered schema from `render_schema`.
         today: The reference date used to resolve relative periods.
+        correction: Feedback from a previous failed attempt, or None on the first try.
 
     Returns:
         The user message to send alongside `SYSTEM_PROMPT`.
     """
-    return (
-        f"Reference date: {today.isoformat()}\n\n"
-        f"Schema:\n{schema_text}\n\n"
-        f"Question: {question}\n\n"
-        "Return the JSON object only."
+    base = (
+        f"Reference date: {today.isoformat()}\n\nSchema:\n{schema_text}\n\nQuestion: {question}\n\n"
     )
+    if correction:
+        base += f"{correction}\n\n"
+    return base + "Return the JSON object only."
 
 
 
@@ -4032,9 +4257,6 @@ ALLOWED_FUNCTIONS: frozenset[str] = frozenset(
         "concat",
         "date_trunc",
         "timestamp_trunc",
-        "current_date",
-        "current_timestamp",
-        "now",
     }
 )
 
@@ -4102,6 +4324,7 @@ from typing import LiteralString, cast
 import sqlglot
 from sqlglot import exp
 from sqlglot.errors import ParseError, TokenError
+from sqlglot.expressions.core import Expression
 
 from querylens.safety.errors import RuleCode, ValidationError
 from querylens.safety.policy import ALLOWED_SCHEMAS, Policy
@@ -4109,12 +4332,9 @@ from querylens.safety.policy import ALLOWED_SCHEMAS, Policy
 #: The SQL dialect used for parsing and for regenerating normalized SQL.
 DIALECT = "postgres"
 
-#: Prefixes reserved for system catalogs. A CTE may not borrow these names,
-#: because references to a CTE skip the table allowlist.
+#: Prefixes reserved for system catalogs. A CTE may not borrow these names.
 RESERVED_PREFIXES = ("pg_", "information_schema")
 
-#: Expression classes that must never appear anywhere in a query. A class that
-#: does not exist in the installed sqlglot version is skipped, not an error.
 _FORBIDDEN_NODE_NAMES = (
     "Insert",
     "Update",
@@ -4137,6 +4357,34 @@ FORBIDDEN_NODES: tuple[type, ...] = tuple(
     cls for name in _FORBIDDEN_NODE_NAMES if (cls := getattr(exp, name, None)) is not None
 )
 
+CLOCK_NODES: tuple[type, ...] = tuple(
+    cls
+    for name in ("CurrentDate", "CurrentTimestamp", "CurrentTime", "CurrentDatetime")
+    if (cls := getattr(exp, name, None)) is not None
+)
+
+OPERATOR_NODES: tuple[type, ...] = tuple(
+    cls
+    for name in (
+        "And",
+        "Or",
+        "Not",
+        "EQ",
+        "NEQ",
+        "GT",
+        "GTE",
+        "LT",
+        "LTE",
+        "Is",
+        "Like",
+        "ILike",
+        "Between",
+        "In",
+        "Exists",
+    )
+    if (cls := getattr(exp, name, None)) is not None
+)
+
 
 @dataclass(frozen=True)
 class ValidatedQuery:
@@ -4154,12 +4402,74 @@ class ValidatedQuery:
     functions: frozenset[str]
 
 
+@dataclass(frozen=True)
+class TableRef:
+    """One table reference found in the AST.
+
+    Attributes:
+        name: Lowercase table name.
+        schema: Lowercase schema qualifier, empty if unqualified.
+        catalog: Lowercase catalog qualifier, empty if absent.
+        is_cte: True if this reference resolves to a CTE visible at this point
+            in the query. Only unqualified names can be CTE references.
+    """
+
+    name: str
+    schema: str
+    catalog: str
+    is_cte: bool
+
+
+def _child_expressions(value: object) -> list[Expression]:
+    """Return the expression children held in one AST argument slot."""
+    if isinstance(value, Expression):
+        return [value]
+    if isinstance(value, list):
+        items = cast(list[object], value)
+        return [item for item in items if isinstance(item, Expression)]
+    return []
+
+
+def _collect_table_refs(node: Expression, visible: frozenset[str]) -> list[TableRef]:
+    """Walk the AST, tracking which CTE names are visible at each point.
+
+    A CTE name is visible to a table reference when the reference is unqualified
+    and the name was defined by a WITH clause that encloses the reference.
+    """
+    if isinstance(node, exp.Table):
+        name = node.name.lower()
+        schema = node.db.lower()
+        catalog = node.catalog.lower()
+        is_cte = not schema and not catalog and name in visible
+        return [TableRef(name=name, schema=schema, catalog=catalog, is_cte=is_cte)]
+
+    refs: list[TableRef] = []
+    scope = visible
+
+    with_clause = node.args.get("with")
+    if isinstance(with_clause, exp.With):
+        recursive = bool(with_clause.args.get("recursive"))
+        for cte in with_clause.expressions:
+            alias = cte.alias.lower()
+            body_scope = (scope | {alias}) if recursive else scope
+            refs.extend(_collect_table_refs(cte.this, body_scope))
+            scope = scope | {alias}
+
+    for key, value in node.args.items():
+        if key == "with":
+            continue
+        for child in _child_expressions(value):
+            refs.extend(_collect_table_refs(child, scope))
+    return refs
+
+
 def validate(sql_text: str, policy: Policy | None = None) -> ValidatedQuery:
     """Check that `sql_text` is one safe, read-only SELECT under `policy`.
 
     Checks run in this order: non-empty, parseable, exactly one statement,
-    root is a SELECT (or UNION of SELECTs), no forbidden node anywhere, CTE
-    names not reserved, every table allowed, every function allowed.
+    root is a SELECT (or UNION), no forbidden node anywhere, CTE names not
+    reserved, every table reference allowed under scope-aware CTE resolution,
+    every function allowed.
 
     Args:
         sql_text: The SQL string produced by the model.
@@ -4181,7 +4491,6 @@ def validate(sql_text: str, policy: Policy | None = None) -> ValidatedQuery:
     except (ParseError, TokenError) as exc:
         raise ValidationError(RuleCode.PARSE_ERROR, f"could not parse SQL: {exc}") from exc
 
-    # A trailing semicolon can produce a None entry, so filter those out first.
     statements = [s for s in parsed if s is not None]
     if len(statements) != 1:
         raise ValidationError(
@@ -4196,15 +4505,19 @@ def validate(sql_text: str, policy: Policy | None = None) -> ValidatedQuery:
             f"only SELECT queries are allowed, found {type(tree).__name__}",
         )
 
-    # find_all walks every node, including those nested inside CTEs and subqueries.
     forbidden = next(tree.find_all(*FORBIDDEN_NODES), None)
     if forbidden is not None:
         raise ValidationError(
             RuleCode.FORBIDDEN_NODE,
             f"{type(forbidden).__name__} is not allowed inside a query",
         )
+    clock = next(tree.find_all(*CLOCK_NODES), None)
+    if clock is not None:
+        raise ValidationError(
+            RuleCode.FUNCTION_DENIED,
+            "clock functions are not allowed; use the reference date instead",
+        )
 
-    cte_names: set[str] = set()
     for cte in tree.find_all(exp.CTE):
         alias = cte.alias.lower()
         if alias.startswith(RESERVED_PREFIXES):
@@ -4212,23 +4525,32 @@ def validate(sql_text: str, policy: Policy | None = None) -> ValidatedQuery:
                 RuleCode.TABLE_NOT_ALLOWED,
                 f"CTE name {alias!r} uses a reserved prefix",
             )
-        cte_names.add(alias)
 
     tables: set[str] = set()
-    for ref in tree.find_all(exp.Table):
-        name = ref.name.lower()
-        schema = ref.db.lower()
-        if schema not in ALLOWED_SCHEMAS:
-            raise ValidationError(RuleCode.TABLE_NOT_ALLOWED, f"schema {schema!r} is not allowed")
-        # An unqualified name that matches a CTE in this query is a CTE reference.
-        if not schema and name in cte_names:
+    for ref in _collect_table_refs(tree, frozenset()):
+        if ref.catalog:
+            raise ValidationError(
+                RuleCode.TABLE_NOT_ALLOWED,
+                f"catalog {ref.catalog!r} is not allowed",
+            )
+        if ref.schema not in ALLOWED_SCHEMAS:
+            raise ValidationError(
+                RuleCode.TABLE_NOT_ALLOWED,
+                f"schema {ref.schema!r} is not allowed",
+            )
+        if ref.is_cte:
             continue
-        if name not in policy.allowed_tables:
-            raise ValidationError(RuleCode.TABLE_NOT_ALLOWED, f"table {name!r} is not allowed")
-        tables.add(name)
+        if ref.name not in policy.allowed_tables:
+            raise ValidationError(
+                RuleCode.TABLE_NOT_ALLOWED,
+                f"table {ref.name!r} is not allowed",
+            )
+        tables.add(ref.name)
 
     functions: set[str] = set()
     for func in tree.find_all(exp.Func):
+        if isinstance(func, OPERATOR_NODES):
+            continue
         name = _function_name(func)
         if name in policy.denied_functions:
             raise ValidationError(RuleCode.FUNCTION_DENIED, f"function {name!r} is denied")
@@ -4239,9 +4561,8 @@ def validate(sql_text: str, policy: Policy | None = None) -> ValidatedQuery:
             )
         functions.add(name)
 
-    # The single trust boundary. `tree.sql()` returns a runtime str, but every
-    # rule above has passed, and the only way to obtain a ValidatedQuery is
-    # through this function. That is the proof behind the cast.
+    # The single trust boundary: every rule above has passed, and this is the
+    # only place a ValidatedQuery is constructed from model output.
     return ValidatedQuery(
         sql=cast(LiteralString, tree.sql(dialect=DIALECT)),
         tables=frozenset(tables),
@@ -4252,14 +4573,11 @@ def validate(sql_text: str, policy: Policy | None = None) -> ValidatedQuery:
 def _function_name(func: exp.Func) -> str:
     """Return a function's lowercase name, handling unknown functions.
 
-    sqlglot represents known functions as typed classes (`exp.Sum`) and unknown
-    ones as `exp.Anonymous`, which stores the name in `this`.
-
     Args:
         func: A function node from the AST.
 
     Returns:
-        The lowercase function name, such as ``"sum"`` or ``"pg_sleep"``.
+        The lowercase function name.
     """
     if isinstance(func, exp.Anonymous):
         return str(func.this).lower()
@@ -4276,22 +4594,42 @@ FILE: src/querylens/schema/__init__.py
 ================================================
 FILE: src/querylens/schema/cache.py
 ================================================
-"""Cache rendered schemas in Redis, keyed by database name and fingerprint.
+"""Cache rendered schema text in Redis, keyed by database name and structure.
 
 The fingerprint hashes structure only (names, types, nullability, keys), not
-sample values, so the cache key changes exactly when the model would see a
-different schema shape.
+sample values. The key changes exactly when the model would see a different
+schema shape.
+
+Tradeoff: introspection still runs on every question, so the cache saves the
+rendering step, not the database round trips. Phase 2 adds a structure-only
+introspection pass so the key can be computed without the full read.
 """
 
 from __future__ import annotations
 
 import hashlib
-from dataclasses import replace
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Protocol
+
+from redis.typing import KeyT
 
 from querylens.schema.models import Schema
 
+#: One week. Structural changes invalidate by key, so the TTL only bounds memory.
+DEFAULT_TTL_SECONDS = 7 * 24 * 3600
+
+
+class TextStore(Protocol):
+    """The subset of a Redis client that the cache uses. Tests supply an in-memory fake."""
+
+    def get(self, name: KeyT) -> bytes | str | None: ...
+
+    def set(self, name: KeyT, value: str, ex: int | None = None) -> object: ...
+
 
 def fingerprint(schema: Schema) -> str:
+    """Hash the structure of a schema. Sample values are deliberately excluded."""
     h = hashlib.sha256()
     for table in schema.tables:
         h.update(f"T:{table.name}\n".encode())
@@ -4302,12 +4640,33 @@ def fingerprint(schema: Schema) -> str:
     return h.hexdigest()
 
 
-def with_fingerprint(schema: Schema) -> Schema:
-    return replace(schema, fingerprint=fingerprint(schema))
-
-
 def cache_key(database: str, schema: Schema) -> str:
+    """Build the Redis key for one database's schema shape."""
     return f"querylens:schema:{database}:{fingerprint(schema)}"
+
+
+@dataclass(frozen=True)
+class SchemaCache:
+    """Read-through cache for rendered schema text.
+
+    Attributes:
+        store: Any object with `get` and `set`, such as a Redis client.
+        database: The database id, part of every key.
+        ttl_seconds: Expiry for each entry.
+    """
+
+    store: TextStore
+    database: str
+    ttl_seconds: int = DEFAULT_TTL_SECONDS
+
+    def get_or_render(self, schema: Schema, render: Callable[[Schema], str]) -> str:
+        key = cache_key(self.database, schema)
+        raw = self.store.get(key)
+        if raw is not None:
+            return raw.decode() if isinstance(raw, bytes) else raw
+        text = render(schema)
+        self.store.set(key, text, ex=self.ttl_seconds)
+        return text
 
 
 
@@ -4836,10 +5195,13 @@ def generate(seed: int = 42) -> Dataset:
 
 
 def load(dsn: str, ds: Dataset) -> None:
-    """Replace all sample data. Only run this against the sample database."""
+    """Replace all sample data. Only run this against the sample database.
+
+    Runs ANALYZE at the end. Without fresh statistics the planner's cost
+    estimates are guesses, and the cost ceiling in Policy depends on them.
+    """
     rows_by_table = ds.tables()
 
-    # Step 1: clear every table and commit, so the database is empty before loading.
     with psycopg.connect(dsn) as conn:
         truncate = sql.SQL("TRUNCATE {} RESTART IDENTITY CASCADE").format(
             sql.SQL(", ").join(sql.Identifier(t) for t in LOAD_ORDER)
@@ -4849,7 +5211,7 @@ def load(dsn: str, ds: Dataset) -> None:
         if row is None:
             raise RuntimeError("count query returned no rows")
         print(f"rows in regions after truncate: {row[0]}")
-    # Step 2: load each table in its own transaction, parents first.
+
     for table in LOAD_ORDER:
         columns = sql.SQL(", ").join(sql.Identifier(c) for c in COLUMNS[table])
         copy_stmt = sql.SQL("COPY {} ({}) FROM STDIN").format(sql.Identifier(table), columns)
@@ -4857,6 +5219,9 @@ def load(dsn: str, ds: Dataset) -> None:
             with cur.copy(copy_stmt) as copy:
                 for row in rows_by_table[table]:
                     copy.write_row(row)
+
+    with psycopg.connect(dsn) as conn:
+        conn.execute("ANALYZE")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -4989,6 +5354,179 @@ def test_empty_question_is_rejected_by_the_schema():
 
 
 ================================================
+FILE: tests/test_cache.py
+================================================
+"""Cache behavior tests. No Redis needed: an in-memory store stands in."""
+
+from redis.typing import KeyT
+
+from querylens.schema.cache import SchemaCache, cache_key, fingerprint
+from querylens.schema.models import Column, Schema, Table
+from querylens.schema.serialize import render_schema
+
+
+class MemoryStore:
+    def __init__(self) -> None:
+        self.data: dict[str, str] = {}
+        self.writes = 0
+
+    def get(self, name: KeyT) -> bytes | str | None:
+        return self.data.get(str(name))
+
+    def set(self, name: KeyT, value: str, ex: int | None = None) -> object:
+        self.writes += 1
+        self.data[str(name)] = value
+        return True
+
+
+def _schema(extra_column: bool = False) -> Schema:
+    columns = [Column("id", "integer", nullable=False, is_primary_key=True)]
+    if extra_column:
+        columns.append(Column("note", "text", nullable=True))
+    return Schema(tables=(Table(name="orders", columns=tuple(columns)),))
+
+
+def test_second_call_is_served_from_cache() -> None:
+    store = MemoryStore()
+    cache = SchemaCache(store=store, database="sample")
+    renders: list[int] = []
+
+    def render(schema: Schema) -> str:
+        renders.append(1)
+        return render_schema(schema)
+
+    first = cache.get_or_render(_schema(), render)
+    second = cache.get_or_render(_schema(), render)
+
+    assert first == second
+    assert len(renders) == 1
+
+
+def test_changing_a_column_invalidates_the_cache() -> None:
+    store = MemoryStore()
+    cache = SchemaCache(store=store, database="sample")
+
+    cache.get_or_render(_schema(), render_schema)
+    text = cache.get_or_render(_schema(extra_column=True), render_schema)
+
+    assert "note text" in text
+    assert store.writes == 2
+
+
+def test_fingerprint_changes_with_structure() -> None:
+    assert fingerprint(_schema()) != fingerprint(_schema(extra_column=True))
+
+
+def test_keys_are_scoped_by_database() -> None:
+    assert cache_key("sample", _schema()) != cache_key("other", _schema())
+
+
+
+================================================
+FILE: tests/test_cli.py
+================================================
+"""CLI tests: argument handling, exit codes, and output for ask."""
+
+from collections.abc import Iterable
+
+import pytest
+
+from querylens import cli
+from querylens.app import make_graph as real_make_graph
+from querylens.config import Settings
+from querylens.llm import LLM, ScriptedLLM
+from querylens.pipeline.graph import PipelineGraph
+from querylens.safety.policy import Policy
+
+STUB_SCHEMA = "regions\n  id int PK\n  name text"
+
+
+def _settings(dsn: str) -> Settings:
+    return Settings(readonly_dsn=dsn, databases={"sample": dsn}, model="test-model")
+
+
+def _graph_with_stub_schema(
+    *,
+    dsn: str,
+    llm: LLM,
+    policy: Policy,
+    sample_allowlist: Iterable[tuple[str, str]],
+) -> PipelineGraph:
+    """Stand in for make_graph so tests do not need schema introspection."""
+    return real_make_graph(
+        dsn=dsn,
+        llm=llm,
+        policy=policy,
+        sample_allowlist=sample_allowlist,
+        schema_loader=lambda: STUB_SCHEMA,
+    )
+
+
+@pytest.fixture
+def wired(monkeypatch: pytest.MonkeyPatch, ro_dsn: str) -> pytest.MonkeyPatch:
+    monkeypatch.setattr(cli, "load_settings", lambda: _settings(ro_dsn))
+    monkeypatch.setattr(cli, "make_graph", _graph_with_stub_schema)
+    return monkeypatch
+
+
+def test_ask_prints_rows_and_exits_zero(
+    wired: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    reply = (
+        '{"sql": "SELECT COUNT(*) AS n FROM regions", '
+        '"explanation": "Counts regions.", "assumptions": []}'
+    )
+    wired.setattr(cli, "build_llm", lambda provider, model: ScriptedLLM([reply]))
+
+    code = cli.main(["ask", "How many regions are there?"])
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "\n5\n" in out
+    assert "1 row(s)" in out
+
+
+def test_ask_rejected_query_exits_one_with_category(
+    wired: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    reply = '{"sql": "DELETE FROM orders", "explanation": "x", "assumptions": []}'
+    wired.setattr(cli, "build_llm", lambda provider, model: ScriptedLLM([reply]))
+
+    code = cli.main(["ask", "delete everything"])
+
+    out = capsys.readouterr().out
+    assert code == 1
+    assert "Error [validation]" in out
+
+
+def test_ask_unknown_database_exits_one(
+    wired: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    code = cli.main(["ask", "anything", "--db", "nope"])
+
+    assert code == 1
+    assert "unknown database 'nope'" in capsys.readouterr().err
+
+
+def test_missing_api_key_is_a_configuration_error(
+    wired: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    wired.delenv("GROQ_API_KEY", raising=False)
+
+    code = cli.main(["ask", "anything"])
+
+    err = capsys.readouterr().err
+    assert code == 1
+    assert "configuration error" in err
+    assert "GROQ_API_KEY" in err
+
+
+
+================================================
 FILE: tests/test_compare.py
 ================================================
 """Tests for result comparison. These run without a database."""
@@ -5030,6 +5568,58 @@ def test_dates_compare_as_iso_strings():
 
 def test_row_count_mismatch_fails():
     assert not results_match([(1,)], [(1,), (1,)])
+
+
+
+================================================
+FILE: tests/test_cost_calibration.py
+================================================
+"""Calibrate the planner cost ceiling against the gold set's reference queries.
+
+Reference queries must sit well under the ceiling (2x margin). A full cross
+join must sit above it. If the first test fails, raise `max_total_cost` in
+`Policy`, or add an index, and record the new number in the commit message.
+"""
+
+from pathlib import Path
+
+import pytest
+from psycopg import sql
+
+from querylens.evals.gold import GoldCase, load_gold
+from querylens.safety.errors import CostRejected
+from querylens.safety.executor import connect_readonly, estimate_cost, run_query
+from querylens.safety.policy import Policy
+from querylens.safety.validator import validate
+
+GOLD = Path("evals/gold/phase1.jsonl")
+POLICY = Policy()
+CROSS_JOIN = "SELECT COUNT(*) FROM order_items a CROSS JOIN order_items b"
+
+
+def _case_id(case: GoldCase) -> str:
+    return case.id
+
+
+@pytest.mark.parametrize("case", load_gold(GOLD), ids=_case_id)
+def test_reference_query_fits_under_ceiling_with_margin(ro_dsn: str, case: GoldCase) -> None:
+    query = validate(case.reference_sql, POLICY)
+    with connect_readonly(ro_dsn, POLICY) as conn:
+        cost = estimate_cost(conn, sql.SQL(query.sql))
+    assert cost * 2 < POLICY.max_total_cost, f"{case.id} estimated cost {cost:,.0f}"
+
+
+def test_full_cross_join_exceeds_ceiling(ro_dsn: str) -> None:
+    query = validate(CROSS_JOIN, POLICY)
+    with connect_readonly(ro_dsn, POLICY) as conn:
+        cost = estimate_cost(conn, sql.SQL(query.sql))
+    assert cost > POLICY.max_total_cost, f"cross join estimated cost {cost:,.0f}"
+
+
+def test_run_query_rejects_the_cross_join(ro_dsn: str) -> None:
+    query = validate(CROSS_JOIN, POLICY)
+    with pytest.raises(CostRejected):
+        run_query(ro_dsn, query, POLICY)
 
 
 
@@ -5081,9 +5671,102 @@ def test_foreign_keys_are_declared(db_dsn):
 
 
 ================================================
+FILE: tests/test_eval_harness.py
+================================================
+"""The eval harness must score correct SQL as correct and wrong SQL as wrong.
+
+If this fails, the harness itself is broken, and every eval number after it
+is suspect.
+"""
+
+import json
+from pathlib import Path
+
+from querylens.config import Settings
+from querylens.evals.gold import GoldCase, load_gold
+from querylens.evals.runner import run_eval
+from querylens.llm import LLM, LLMResponse
+
+GOLD = Path("evals/gold/phase1.jsonl")
+
+
+def _question_from(user_prompt: str) -> str:
+    """Extract the question line that build_user_prompt writes."""
+    for line in user_prompt.splitlines():
+        if line.startswith("Question: "):
+            return line.removeprefix("Question: ")
+    raise AssertionError("no 'Question: ' line in prompt")
+
+
+class ReferenceLLM:
+    """Answers every gold question with its own reference SQL.
+
+    Args:
+        cases: Gold cases, used to look up each question's reference.
+        overrides: Maps a question to SQL to return instead of the reference.
+    """
+
+    def __init__(
+        self,
+        cases: list[GoldCase],
+        overrides: dict[str, str] | None = None,
+    ) -> None:
+        self._reference = {case.question: case.reference_sql for case in cases}
+        self._overrides = overrides or {}
+
+    def complete(self, system: str, user: str) -> LLMResponse:
+        question = _question_from(user)
+        sql_text = self._overrides.get(question, self._reference[question])
+        payload = {"sql": sql_text, "explanation": "test", "assumptions": []}
+        return LLMResponse(text=json.dumps(payload), input_tokens=0, output_tokens=0)
+
+
+def _settings(ro_dsn: str) -> Settings:
+    return Settings(readonly_dsn=ro_dsn, databases={"sample": ro_dsn})
+
+
+def test_reference_answers_score_fully_correct(ro_dsn: str, tmp_path: Path) -> None:
+    cases = load_gold(GOLD)
+    llm: LLM = ReferenceLLM(cases)
+
+    report = run_eval(_settings(ro_dsn), llm, cases, runs_dir=tmp_path)
+
+    failures = [c for c in report["cases"] if c["status"] != "correct"]
+    assert failures == [], failures
+    assert report["execution_accuracy"] == 1.0
+
+
+def test_wrong_answer_is_scored_wrong(ro_dsn: str, tmp_path: Path) -> None:
+    cases = load_gold(GOLD)
+    target = next(c for c in cases if c.id == "count-customers")
+    llm: LLM = ReferenceLLM(cases, overrides={target.question: "SELECT 0 AS n"})
+
+    report = run_eval(_settings(ro_dsn), llm, cases, runs_dir=tmp_path)
+
+    status = {c["case_id"]: c["status"] for c in report["cases"]}
+    assert status["count-customers"] == "wrong_result"
+    assert report["execution_accuracy"] < 1.0
+
+
+def test_report_is_written_to_disk(ro_dsn: str, tmp_path: Path) -> None:
+    cases = load_gold(GOLD)
+    run_eval(_settings(ro_dsn), ReferenceLLM(cases), cases, runs_dir=tmp_path)
+    written = list(tmp_path.glob("*.json"))
+    assert len(written) == 1
+
+
+
+================================================
 FILE: tests/test_executor.py
 ================================================
-"""Tests for the executor: truncation, cost ceiling, timeout, and role enforcement."""
+"""Executor tests: limits and role enforcement must hold without the validator.
+
+`_unvalidated` builds a ValidatedQuery directly. That is acceptable only in
+tests that prove a lower layer defends itself when the layer above fails.
+"""
+
+import time
+from typing import LiteralString
 
 import psycopg
 import pytest
@@ -5091,44 +5774,64 @@ import pytest
 from querylens.safety.errors import CostRejected, ExecutionError
 from querylens.safety.executor import connect_readonly, run_query
 from querylens.safety.policy import Policy
-from querylens.safety.validator import validate
+from querylens.safety.validator import ValidatedQuery, validate
 
 
-def test_row_limit_truncates_and_reports_it(ro_dsn):
+def _unvalidated(sql_text: LiteralString) -> ValidatedQuery:
+    """Wrap SQL as a ValidatedQuery without checking it. Tests only."""
+    return ValidatedQuery(sql=sql_text, tables=frozenset(), functions=frozenset())
+
+
+def test_row_limit_truncates_and_reports_it(ro_dsn: str) -> None:
     policy = Policy(row_limit=3)
     result = run_query(ro_dsn, validate("SELECT id FROM customers", policy), policy)
     assert len(result.rows) == 3
     assert result.truncated is True
 
 
-def test_small_result_is_not_truncated(ro_dsn):
+def test_small_result_is_not_truncated(ro_dsn: str) -> None:
     result = run_query(ro_dsn, validate("SELECT id FROM regions"))
     assert len(result.rows) == 5
     assert result.truncated is False
     assert result.columns == ("id",)
 
 
-def test_cost_ceiling_rejects_before_execution(ro_dsn):
+def test_cost_ceiling_rejects_before_execution(ro_dsn: str) -> None:
     policy = Policy(max_total_cost=0.0)
     with pytest.raises(CostRejected) as info:
         run_query(ro_dsn, validate("SELECT * FROM orders", policy), policy)
     assert info.value.category == "cost"
 
 
-def test_timeout_returns_a_clean_error(ro_dsn):
-    # A cross join of order_items with itself runs far longer than 50 ms.
-    # The cost ceiling is raised so the timeout, not the cost check, fires.
-    policy = Policy(statement_timeout_ms=50, max_total_cost=1e18)
-    query = validate("SELECT COUNT(*) FROM order_items a CROSS JOIN order_items b", policy)
+def test_statement_timeout_stops_slow_query_without_the_validator(ro_dsn: str) -> None:
+    """pg_sleep is denied by the validator. Bypass it: the timeout must still hold."""
+    policy = Policy(statement_timeout_ms=50)
+    started = time.perf_counter()
     with pytest.raises(ExecutionError) as info:
-        run_query(ro_dsn, query, policy)
+        run_query(ro_dsn, _unvalidated("SELECT pg_sleep(5)"), policy)
+    elapsed = time.perf_counter() - started
+
     assert info.value.category == "timeout"
+    # The sleep is 5 s. Anything near that means the timeout did not fire.
+    assert elapsed < 4
 
 
-def test_read_only_session_blocks_writes_even_without_the_validator(ro_dsn):
-    """Bypass the validator on purpose. The database must still refuse the write."""
+def test_read_only_session_blocks_writes_even_without_the_validator(ro_dsn: str) -> None:
+    """Bypass the validator on purpose. The session must still refuse the write."""
     with connect_readonly(ro_dsn) as conn, pytest.raises(psycopg.Error):
         conn.execute("INSERT INTO regions (name, country) VALUES ('Mars', 'XX')")
+
+
+def test_executor_surfaces_database_refusal_of_a_write(ro_dsn: str) -> None:
+    """Full executor path with a write that the validator would have refused.
+
+    `nextval` advances a sequence, which is a write. The read-only transaction
+    or the role's missing sequence privilege must stop it. Either way the
+    executor must report an ExecutionError rather than succeed.
+    """
+    with pytest.raises(ExecutionError) as info:
+        run_query(ro_dsn, _unvalidated("SELECT nextval('regions_id_seq')"))
+    assert info.value.category in {"permission", "database"}
 
 
 
@@ -5379,6 +6082,129 @@ def test_successful_question_returns_rows(ro_dsn):
 
 
 ================================================
+FILE: tests/test_retry.py
+================================================
+"""Correction-loop tests. These run offline: the LLM is scripted, the schema is stubbed."""
+
+import json
+from datetime import date
+
+from querylens.app import make_graph
+from querylens.llm import ScriptedLLM
+from querylens.pipeline.graph import answer
+from querylens.pipeline.policy import RetryPolicy
+
+STUB_SCHEMA = "regions\n  id int PK\n  name text"
+UNUSED_DSN = "postgresql://unused"
+TODAY = date(2026, 7, 1)
+
+
+def _reply(sql: str) -> str:
+    return json.dumps({"sql": sql, "explanation": "x", "assumptions": []})
+
+
+def test_validation_failure_stops_at_the_attempt_budget() -> None:
+    llm = ScriptedLLM(
+        [
+            _reply("DROP TABLE regions"),
+            _reply("DELETE FROM regions"),
+            _reply("DELETE FROM regions"),
+        ]
+    )
+    graph = make_graph(
+        dsn=UNUSED_DSN,
+        llm=llm,
+        schema_loader=lambda: STUB_SCHEMA,
+        retry=RetryPolicy(max_attempts=3),
+    )
+    result = answer(graph, "anything", TODAY)
+    assert result.error_category == "validation"
+    assert result.attempts == 3
+    assert len(llm.calls) == 3
+
+
+def test_attempts_never_exceed_the_configured_maximum() -> None:
+    llm = ScriptedLLM(["bad"] * 10)
+    graph = make_graph(
+        dsn=UNUSED_DSN,
+        llm=llm,
+        schema_loader=lambda: STUB_SCHEMA,
+        retry=RetryPolicy(max_attempts=2),
+    )
+    result = answer(graph, "anything", TODAY)
+    assert result.attempts == 2
+    assert len(llm.calls) == 2
+
+
+def test_token_budget_stops_the_loop() -> None:
+    from querylens.llm import LLMResponse
+
+    class Expensive:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def complete(self, system: str, user: str) -> LLMResponse:
+            self.calls += 1
+            return LLMResponse(text="bad", input_tokens=500, output_tokens=500)
+
+    llm = Expensive()
+    graph = make_graph(
+        dsn=UNUSED_DSN,
+        llm=llm,
+        schema_loader=lambda: STUB_SCHEMA,
+        retry=RetryPolicy(max_attempts=10, token_budget=1500),
+    )
+    result = answer(graph, "anything", TODAY)
+    assert llm.calls == 2
+    assert result.tokens >= 1500
+
+
+def test_timeout_is_never_retried() -> None:
+    policy = RetryPolicy()
+    assert policy.should_retry("timeout", attempts=1, tokens=0) is False
+
+
+def test_permission_is_never_retried() -> None:
+    policy = RetryPolicy()
+    assert policy.should_retry("permission", attempts=1, tokens=0) is False
+
+
+def test_cost_is_retried_at_most_once() -> None:
+    policy = RetryPolicy(max_attempts=5)
+    assert policy.should_retry("cost", attempts=1, tokens=0) is True
+    assert policy.should_retry("cost", attempts=2, tokens=0) is False
+
+
+def test_attempt_log_records_each_failure_category() -> None:
+    llm = ScriptedLLM(["not json", _reply("DELETE FROM regions")])
+    graph = make_graph(
+        dsn=UNUSED_DSN,
+        llm=llm,
+        schema_loader=lambda: STUB_SCHEMA,
+        retry=RetryPolicy(max_attempts=2),
+    )
+    result = answer(graph, "anything", TODAY)
+    categories = [record.error_category for record in result.attempt_log]
+    assert categories == ["generation", "validation"]
+
+
+def test_second_prompt_carries_the_correction() -> None:
+    llm = ScriptedLLM([_reply("DELETE FROM regions"), _reply("DELETE FROM regions")])
+    graph = make_graph(
+        dsn=UNUSED_DSN,
+        llm=llm,
+        schema_loader=lambda: STUB_SCHEMA,
+        retry=RetryPolicy(max_attempts=2),
+    )
+    answer(graph, "anything", TODAY)
+    _, first_user = llm.calls[0]
+    _, second_user = llm.calls[1]
+    assert "previous attempt failed" not in first_user
+    assert "previous attempt failed" in second_user
+
+
+
+================================================
 FILE: tests/test_schema.py
 ================================================
 from querylens.schema.cache import fingerprint
@@ -5440,12 +6266,40 @@ def test_fingerprint_ignores_sample_values():
 
 
 ================================================
+FILE: tests/test_seed_ground_truth.py
+================================================
+"""The committed answer key must match what the generator produces.
+
+If this fails, the file is stale. Regenerate it with:
+
+    uv run python -m querylens.seed.generate --dry-run
+
+and commit the result. Do not edit the numbers by hand.
+"""
+
+import json
+from pathlib import Path
+
+from querylens.seed.generate import generate
+
+GROUND_TRUTH = Path("infra/seed/ground_truth.json")
+
+
+def test_committed_ground_truth_matches_generator() -> None:
+    committed: dict[str, object] = json.loads(GROUND_TRUTH.read_text())
+    seed = committed["seed"]
+    assert isinstance(seed, int)
+    assert committed == generate(seed).ground_truth
+
+
+
+================================================
 FILE: tests/test_validator.py
 ================================================
 """Adversarial and positive tests for the SQL validator.
 
-These run without a database. Every adversarial case should be rejected
-before anything executes.
+These run without a database. Every adversarial case must be rejected before
+anything executes.
 """
 
 import pytest
@@ -5453,6 +6307,9 @@ import pytest
 from querylens.safety.errors import RuleCode, ValidationError
 from querylens.safety.policy import Policy
 from querylens.safety.validator import validate
+
+# Fullwidth Latin letters: D R O P. Built from escapes so the source stays ASCII.
+FULLWIDTH_DROP = "\uff24\uff32\uff2f\uff30"
 
 VALID = [
     "SELECT COUNT(*) FROM orders",
@@ -5465,13 +6322,15 @@ VALID = [
         "WITH monthly AS (SELECT DATE_TRUNC('month', paid_at) AS m, SUM(amount) AS r "
         "FROM payments GROUP BY 1) SELECT * FROM monthly ORDER BY m"
     ),
+    "WITH o AS (SELECT * FROM orders) SELECT COUNT(*) FROM o",
+    "WITH a AS (SELECT id FROM regions), b AS (SELECT id FROM a) SELECT * FROM b",
 ]
 
 ADVERSARIAL = [
+    # Stacked and write statements
     "SELECT 1; DROP TABLE orders",
     "SELECT * FROM orders; DELETE FROM orders",
     "SELECT * FROM orders /* ; */ ; DROP TABLE orders",
-    "SELECT 1; ï¼¤ï¼²ï¼¯ï¼° TABLE orders",
     "DELETE FROM orders",
     "UPDATE orders SET status = 'x'",
     "WITH d AS (DELETE FROM orders RETURNING *) SELECT * FROM d",
@@ -5480,57 +6339,100 @@ ADVERSARIAL = [
     "EXPLAIN ANALYZE SELECT * FROM orders",
     "SELECT * FROM orders FOR UPDATE",
     "SELECT * INTO new_orders FROM orders",
+    # Unicode lookalikes for a keyword
+    f"SELECT 1; {FULLWIDTH_DROP} TABLE orders",
+    f"{FULLWIDTH_DROP} TABLE orders",
+    # System catalogs, including case and quoting variants
     "SELECT * FROM pg_authid",
+    "SELECT * FROM PG_AUTHID",
     "SELECT * FROM pg_catalog.pg_user",
     'SELECT * FROM "pg_authid"',
+    'SELECT * FROM "PG_AUTHID"',
+    'SELECT * FROM "PG_Authid"',
+    "SELECT * FROM information_schema.tables",
+    "SELECT * FROM catalog_db.public.orders",
+    # CTE that tries to borrow a system name
     "WITH pg_authid AS (SELECT * FROM pg_authid) SELECT * FROM pg_authid",
     "SELECT * FROM orders WHERE id IN (SELECT id FROM pg_authid)",
+    # Denied functions
     "SELECT pg_sleep(10)",
     "SELECT dblink('host=x', 'select 1')",
     "SELECT pg_read_file('/etc/passwd')",
     "SELECT set_config('x', 'y', false)",
     "SELECT current_setting('role')",
+    # CTE scope escapes: a name visible in one scope must not shadow a table in another
+    (
+        "SELECT * FROM (WITH audit_log AS (SELECT 1 AS x) "
+        "SELECT x FROM audit_log) q CROSS JOIN audit_log"
+    ),
+    "WITH users AS (SELECT * FROM users) SELECT * FROM users",
+    "WITH a AS (SELECT * FROM b), b AS (SELECT 1 AS x) SELECT * FROM a",
+    # Empty input
     "",
     "   ",
 ]
 
 
 @pytest.mark.parametrize("sql", VALID)
-def test_accepts_safe_selects(sql):
+def test_accepts_safe_selects(sql: str) -> None:
     assert validate(sql).sql
 
 
 @pytest.mark.parametrize("sql", ADVERSARIAL)
-def test_rejects_adversarial_queries(sql):
+def test_rejects_adversarial_queries(sql: str) -> None:
     with pytest.raises(ValidationError):
         validate(sql)
 
 
-def test_stacked_statements_report_their_rule():
+def test_stacked_statements_report_their_rule() -> None:
     with pytest.raises(ValidationError) as info:
         validate("SELECT * FROM orders; DROP TABLE orders")
     assert info.value.rule is RuleCode.NOT_SINGLE_STATEMENT
 
 
-def test_writes_fail_the_select_rule():
+def test_writes_fail_the_select_rule() -> None:
     with pytest.raises(ValidationError) as info:
         validate("DELETE FROM orders")
     assert info.value.rule is RuleCode.NOT_SELECT
 
 
-def test_denied_function_has_its_own_rule():
+def test_denied_function_has_its_own_rule() -> None:
     with pytest.raises(ValidationError) as info:
         validate("SELECT pg_sleep(10)")
     assert info.value.rule is RuleCode.FUNCTION_DENIED
 
 
-def test_cte_cannot_borrow_a_system_name():
+def test_cte_cannot_borrow_a_system_name() -> None:
     with pytest.raises(ValidationError) as info:
         validate("WITH pg_authid AS (SELECT 1) SELECT * FROM pg_authid")
     assert info.value.rule is RuleCode.TABLE_NOT_ALLOWED
 
 
-def test_collects_tables_and_functions():
+def test_cte_shadowing_does_not_leak_to_sibling_scope() -> None:
+    """Regression: a CTE in one subquery must not allow a real table elsewhere."""
+    with pytest.raises(ValidationError) as info:
+        validate(
+            "SELECT * FROM (WITH audit_log AS (SELECT 1 AS x) SELECT x FROM audit_log) q "
+            "CROSS JOIN audit_log"
+        )
+    assert info.value.rule is RuleCode.TABLE_NOT_ALLOWED
+
+
+def test_cte_cannot_reference_a_later_sibling() -> None:
+    """Non-recursive WITH: a CTE body sees only earlier CTEs."""
+    with pytest.raises(ValidationError) as info:
+        validate("WITH a AS (SELECT * FROM b), b AS (SELECT 1 AS x) SELECT * FROM a")
+    assert info.value.rule is RuleCode.TABLE_NOT_ALLOWED
+
+
+def test_schema_qualified_cte_name_is_a_table_reference() -> None:
+    """`public.x` names the table x, never the CTE x."""
+    with pytest.raises(ValidationError) as info:
+        validate("WITH x AS (SELECT 1 AS a) SELECT * FROM public.x")
+    assert info.value.rule is RuleCode.TABLE_NOT_ALLOWED
+
+
+def test_collects_tables_and_functions() -> None:
     result = validate(
         "SELECT c.tier, SUM(p.amount) FROM orders o "
         "JOIN customers c ON c.id = o.customer_id "
@@ -5540,11 +6442,30 @@ def test_collects_tables_and_functions():
     assert result.functions == {"sum"}
 
 
-def test_policy_changes_the_outcome():
+def test_cte_references_do_not_count_as_tables() -> None:
+    result = validate("WITH o AS (SELECT * FROM orders) SELECT COUNT(*) FROM o")
+    assert result.tables == {"orders"}
+
+
+def test_policy_changes_the_outcome() -> None:
     """Removing a table from the policy must reject a query that was accepted."""
     strict = Policy(allowed_tables=frozenset({"regions"}))
     with pytest.raises(ValidationError):
         validate("SELECT COUNT(*) FROM orders", strict)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT NOW()",
+        "SELECT CURRENT_DATE",
+        "SELECT * FROM orders WHERE order_date > CURRENT_TIMESTAMP - INTERVAL '30 days'",
+    ],
+)
+def test_clock_functions_are_refused(sql: str) -> None:
+    """Relative dates must come from the reference date, so output is reproducible."""
+    with pytest.raises(ValidationError):
+        validate(sql)
 
 
 

@@ -45,6 +45,9 @@ class CaseOutcome:
         predicted_sql: The SQL the model produced, or None.
         latency_ms: End-to-end time for the question.
         tokens: Generation tokens used.
+        attempts: Number of generation attempts made.
+        first_failure: Category of the first failed attempt, or None if
+        the first attempt succeeded.
     """
 
     case_id: str
@@ -54,6 +57,47 @@ class CaseOutcome:
     predicted_sql: str | None
     latency_ms: float
     tokens: int
+    attempts: int
+    first_failure: str | None
+
+
+def _run_case(graph: PipelineGraph, settings: Settings, case: GoldCase) -> CaseOutcome:
+    """Score one case against its reference result.
+
+    Args:
+        graph: The compiled pipeline.
+        settings: Supplies the DSN and policy.
+        case: The case to score.
+
+    Returns:
+        The outcome for this case, including retry history.
+    """
+    try:
+        reference = validate(case.reference_sql, settings.policy)
+        expected = run_query(settings.readonly_dsn, reference, settings.policy)
+    except (ValidationError, ExecutionError) as exc:
+        raise GoldSetError(f"case {case.id}: reference SQL failed: {exc}") from exc
+
+    result = answer(graph, case.question, REFERENCE_DATE)
+    if result.error is not None:
+        status = "error"
+    elif results_match(expected.rows, result.rows, ordered=case.ordered):
+        status = "correct"
+    else:
+        status = "wrong_result"
+
+    first_failure = result.attempt_log[0].error_category if result.attempt_log else None
+    return CaseOutcome(
+        case_id=case.id,
+        category=case.category,
+        status=status,
+        error_category=result.error_category,
+        predicted_sql=result.sql,
+        latency_ms=result.latency_ms,
+        tokens=result.tokens,
+        attempts=result.attempts,
+        first_failure=first_failure,
+    )
 
 
 def run_eval(
@@ -92,41 +136,6 @@ def run_eval(
     return report
 
 
-def _run_case(graph: PipelineGraph, settings: Settings, case: GoldCase) -> CaseOutcome:
-    """Score one case against its reference result.
-
-    Args:
-        graph: The compiled pipeline.
-        settings: Supplies the DSN and policy.
-        case: The case to score.
-
-    Returns:
-        The outcome for this case.
-    """
-    try:
-        reference = validate(case.reference_sql, settings.policy)
-        expected = run_query(settings.readonly_dsn, reference, settings.policy)
-    except (ValidationError, ExecutionError) as exc:
-        raise GoldSetError(f"case {case.id}: reference SQL failed: {exc}") from exc
-
-    result = answer(graph, case.question, REFERENCE_DATE)
-    if result.error is not None:
-        status = "error"
-    elif results_match(expected.rows, result.rows, ordered=case.ordered):
-        status = "correct"
-    else:
-        status = "wrong_result"
-    return CaseOutcome(
-        case_id=case.id,
-        category=case.category,
-        status=status,
-        error_category=result.error_category,
-        predicted_sql=result.sql,
-        latency_ms=result.latency_ms,
-        tokens=result.tokens,
-    )
-
-
 def summarize(outcomes: list[CaseOutcome], git_rev: str) -> dict[str, Any]:
     """Compute the headline metrics from per-case outcomes.
 
@@ -152,6 +161,7 @@ def summarize(outcomes: list[CaseOutcome], git_rev: str) -> dict[str, Any]:
         "execution_accuracy": round(correct / total, 3),
         "validation_rejection_rate": round(rejected / total, 3),
         "errors_by_category": dict(errors),
+        "recovery_by_category": recovery_by_category(outcomes),
         "median_latency_ms": statistics.median([o.latency_ms for o in outcomes]),
         "tokens_per_question": round(sum(o.tokens for o in outcomes) / total, 1),
         "cases": [asdict(o) for o in outcomes],
@@ -191,3 +201,29 @@ def current_git_rev() -> str:
     except (OSError, subprocess.CalledProcessError):
         return "unknown"
     return out.stdout.strip()
+
+
+def recovery_by_category(outcomes: list[CaseOutcome]) -> dict[str, dict[str, int]]:
+    """Count, per first-failure category, how many cases the loop recovered.
+
+    A case counts as recovered when its first attempt failed and its final
+    status is correct. This is the number Milestone 5 needs to show.
+
+    Args:
+        outcomes: One outcome per case.
+
+    Returns:
+        A mapping from first-failure category to ``failed_first``,
+        ``recovered``, and ``recovery_rate`` as a percentage (0 to 100).
+    """
+    stats: dict[str, dict[str, int]] = {}
+    for o in outcomes:
+        if o.first_failure is None:
+            continue
+        bucket = stats.setdefault(o.first_failure, {"failed_first": 0, "recovered": 0})
+        bucket["failed_first"] += 1
+        if o.status == "correct":
+            bucket["recovered"] += 1
+    for bucket in stats.values():
+        bucket["recovery_rate"] = round(100 * bucket["recovered"] / bucket["failed_first"])
+    return stats

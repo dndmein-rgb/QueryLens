@@ -54,6 +54,7 @@ class Settings:
     policy: Policy = field(default_factory=Policy)
     sample_allowlist: tuple[tuple[str, str], ...] = DEFAULT_SAMPLE_ALLOWLIST
     eval_delay_s: float = 0.0
+    redis_url: str | None = None
 
 
 def _parse_provider(raw: str) -> Provider:
@@ -120,4 +121,5 @@ def load_settings() -> Settings:
         model=os.environ.get("QUERYLENS_MODEL", DEFAULT_MODELS[provider]),
         databases={"sample": ro_dsn},
         eval_delay_s=_parse_delay(os.environ.get("QUERYLENS_EVAL_DELAY_S", "0")),
+        redis_url=os.environ.get("QUERYLENS_REDIS_URL") or None,
     )

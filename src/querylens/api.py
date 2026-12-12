@@ -17,7 +17,7 @@ from typing import Any
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from querylens.app import make_graph
+from querylens.app import make_cache, make_graph
 from querylens.config import Settings, load_settings
 from querylens.llm import LLM, build_llm
 from querylens.pipeline.graph import PipelineGraph, answer
@@ -78,6 +78,7 @@ def create_app(
     def graph_for(database_id: str) -> PipelineGraph | None:
         """Return the pipeline for a database, building it on first use."""
         dsn = cfg.databases.get(database_id)
+
         if dsn is None:
             return None
         with lock:
@@ -89,6 +90,7 @@ def create_app(
                     policy=cfg.policy,
                     sample_allowlist=cfg.sample_allowlist,
                     schema_loader=schema_loader,
+                    cache=make_cache(cfg.redis_url, database_id),
                 )
                 graphs[database_id] = graph
             return graph

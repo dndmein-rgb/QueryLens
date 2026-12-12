@@ -51,9 +51,6 @@ ALLOWED_FUNCTIONS: frozenset[str] = frozenset(
         "concat",
         "date_trunc",
         "timestamp_trunc",
-        "current_date",
-        "current_timestamp",
-        "now",
     }
 )
 
