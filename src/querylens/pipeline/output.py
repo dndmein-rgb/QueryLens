@@ -1,48 +1,73 @@
 """The structured output the model must produce, and the parser that enforces it.
 
-Parsing is a validation step. A malformed response raises `GenerationError`
-here, before any SQL reaches the validator.
+The model returns one of two shapes: SQL to execute, or a clarifying question.
+A Pydantic discriminated union on ``type`` makes the two mutually exclusive.
+Parsing is a validation step, so a malformed response raises `GenerationError`
+before any SQL reaches the validator.
 """
 
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict, Field
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 from pydantic import ValidationError as PydanticValidationError
 
 
 class GenerationError(Exception):
-    """The model's reply could not be turned into a `GeneratedQuery`."""
+    """The model's reply could not be turned into a valid output."""
 
 
-class GeneratedQuery(BaseModel):
-    """What the model returns for one question.
+class SqlAnswer(BaseModel):
+    """The model's SQL for a question it could answer.
 
     Attributes:
+        type: Always ``"sql"``. Selects this branch of the union.
         sql: The SQL the model wrote. Not yet trusted: it still goes through the validator.
         explanation: A short plain-English description of what the query does.
-        assumptions: Every interpretation the model made, such as "revenue means payments".
+        assumptions: Every interpretation the model made.
     """
 
     model_config = ConfigDict(extra="forbid")
 
+    type: Literal["sql"]
     sql: str = Field(min_length=1)
     explanation: str = Field(min_length=1)
     assumptions: list[str] = Field(default_factory=list)
 
 
-def parse_generated(raw: str) -> GeneratedQuery:
+class Clarification(BaseModel):
+    """A question the model needs the user to answer before it can write SQL.
+
+    Attributes:
+        type: Always ``"clarification"``. Selects this branch of the union.
+        question: One short question for the user.
+        options: Suggested answers the user can pick from. Two to four.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["clarification"]
+    question: str = Field(min_length=1)
+    options: list[str] = Field(min_length=2, max_length=4)
+
+
+ModelOutput = Annotated[SqlAnswer | Clarification, Field(discriminator="type")]
+_OUTPUT_ADAPTER: TypeAdapter[SqlAnswer | Clarification] = TypeAdapter(ModelOutput)
+
+
+def parse_output(raw: str) -> SqlAnswer | Clarification:
     """Extract and validate the JSON object from a model reply.
 
     Models sometimes add prose or code fences around JSON. We take the span
-    from the first ``{`` to the last ``}`` and parse that. This is more
-    tolerant than requiring the reply to be pure JSON, and it fails loudly
-    when the span is not valid.
+    from the first ``{`` to the last ``}`` and parse that. Anything else
+    fails loudly.
 
     Args:
         raw: The model's full reply text.
 
     Returns:
-        A validated `GeneratedQuery`.
+        A validated `SqlAnswer` or `Clarification`.
 
     Raises:
         GenerationError: If no JSON object is found or it fails the schema.
@@ -52,6 +77,6 @@ def parse_generated(raw: str) -> GeneratedQuery:
     if start == -1 or end <= start:
         raise GenerationError("no JSON object found in model response")
     try:
-        return GeneratedQuery.model_validate_json(raw[start : end + 1])
+        return _OUTPUT_ADAPTER.validate_json(raw[start : end + 1])
     except PydanticValidationError as exc:
         raise GenerationError(f"model output failed schema validation: {exc}") from exc

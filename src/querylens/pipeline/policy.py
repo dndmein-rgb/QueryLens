@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 #: Error categories that never trigger a retry.
-NON_RETRYABLE: frozenset[str] = frozenset({"timeout", "permission"})
+NON_RETRYABLE: frozenset[str] = frozenset({"timeout", "permission", "clarification"})
 
 #: Categories that get one retry only, because repeating them rarely helps.
 SINGLE_RETRY: frozenset[str] = frozenset({"cost"})
