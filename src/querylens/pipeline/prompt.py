@@ -77,20 +77,26 @@ Examples:
 """
 
 
-def build_user_prompt(question: str, schema_text: str, today: date) -> str:
-    """Assemble the per-question message.
+def build_user_prompt(
+    question: str,
+    schema_text: str,
+    today: date,
+    correction: str | None = None,
+) -> str:
+    """Assemble the per-question message, with an optional correction from a failed attempt.
 
     Args:
         question: The user's natural-language question.
         schema_text: The rendered schema from `render_schema`.
         today: The reference date used to resolve relative periods.
+        correction: Feedback from a previous failed attempt, or None on the first try.
 
     Returns:
         The user message to send alongside `SYSTEM_PROMPT`.
     """
-    return (
-        f"Reference date: {today.isoformat()}\n\n"
-        f"Schema:\n{schema_text}\n\n"
-        f"Question: {question}\n\n"
-        "Return the JSON object only."
+    base = (
+        f"Reference date: {today.isoformat()}\n\nSchema:\n{schema_text}\n\nQuestion: {question}\n\n"
     )
+    if correction:
+        base += f"{correction}\n\n"
+    return base + "Return the JSON object only."

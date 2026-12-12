@@ -8,6 +8,7 @@ import redis
 
 from querylens.llm import LLM
 from querylens.pipeline.graph import PipelineDeps, PipelineGraph, build_graph
+from querylens.pipeline.policy import RetryPolicy
 from querylens.safety.policy import Policy
 from querylens.schema.cache import SchemaCache
 from querylens.schema.introspect import introspect
@@ -69,6 +70,7 @@ def make_graph(
     sample_allowlist: Iterable[tuple[str, str]] = (),
     schema_loader: Callable[[], str] | None = None,
     cache: SchemaCache | None = None,
+    retry: RetryPolicy | None = None,
 ) -> PipelineGraph:
     """Build a ready-to-use pipeline for one database.
 
@@ -79,10 +81,17 @@ def make_graph(
         sample_allowlist: Columns that may be sampled into the prompt.
         schema_loader: Overrides schema loading. Tests use this to avoid a database.
         cache: Optional cache for rendered schema text.
+        retry: Correction-loop limits. Defaults to `RetryPolicy()`.
+
     Returns:
         A compiled LangGraph pipeline.
     """
-
     loader = schema_loader or make_schema_loader(dsn, sample_allowlist, cache)
-    deps = PipelineDeps(llm=llm, load_schema=loader, dsn=dsn, policy=policy or Policy())
+    deps = PipelineDeps(
+        llm=llm,
+        load_schema=loader,
+        dsn=dsn,
+        policy=policy or Policy(),
+        retry=retry or RetryPolicy(),
+    )
     return build_graph(deps)

@@ -8,7 +8,7 @@ last. There are no loops in Phase 1.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date
 from time import perf_counter
 from typing import Any, TypedDict
@@ -17,7 +17,9 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
 from querylens.llm import LLM
+from querylens.pipeline.feedback import correction_message
 from querylens.pipeline.output import GeneratedQuery, GenerationError, parse_generated
+from querylens.pipeline.policy import RetryPolicy
 from querylens.pipeline.prompt import SYSTEM_PROMPT, build_user_prompt
 from querylens.safety.errors import ExecutionError, ValidationError
 from querylens.safety.executor import QueryResult, run_query
@@ -27,11 +29,7 @@ from querylens.safety.validator import validate as validate_sql
 
 
 class PipelineState(TypedDict, total=False):
-    """The shared state that flows through the graph.
-
-    Keys are optional because each node adds its own. A node that fails
-    leaves later keys unset, which format reads with .get().
-    """
+    """Shared state for one question. Keys are optional because nodes add them as they run."""
 
     question: str
     today: date
@@ -41,8 +39,26 @@ class PipelineState(TypedDict, total=False):
     result: QueryResult
     error: str
     error_category: str
+    failed_sql: str | None
     tokens: int
+    attempts: int
+    attempt_log: list[AttemptRecord]
     answer: Answer
+
+
+@dataclass(frozen=True)
+class AttemptRecord:
+    """One generation attempt, kept for the eval report.
+
+    Attributes:
+        number: 1-based attempt number.
+        error_category: Why the attempt failed, or None if it succeeded.
+        tokens: Tokens spent on this attempt.
+    """
+
+    number: int
+    error_category: str | None
+    tokens: int
 
 
 @dataclass(frozen=True)
@@ -60,6 +76,8 @@ class Answer:
     error_category: str | None
     tokens: int
     latency_ms: float
+    attempts: int = 1
+    attempt_log: tuple[AttemptRecord, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -70,18 +88,16 @@ class PipelineDeps:
     load_schema: Callable[[], str]
     dsn: str
     policy: Policy
+    retry: RetryPolicy = field(default_factory=RetryPolicy)
 
 
-#: The compiled pipeline type, with all four LangGraph generics spelled out.
-#: Using one alias everywhere avoids partially unknown types.
 PipelineGraph = CompiledStateGraph[PipelineState, None, PipelineState, PipelineState]
 
 
 def build_graph(deps: PipelineDeps) -> PipelineGraph:
-    """Construct and compile the Phase 1 pipeline."""
+    """Construct and compile the pipeline with a bounded correction loop."""
 
     def load_schema(state: PipelineState) -> dict[str, Any]:
-        """Fetch the schema text the prompt needs."""
         try:
             schema_text = deps.load_schema()
         except Exception as exc:
@@ -89,85 +105,87 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
                 "error": f"Failed to load database schema: {exc}",
                 "error_category": "database",
             }
-
-        return {"schema_text": schema_text}
+        return {"schema_text": schema_text, "attempts": 0, "attempt_log": []}
 
     def generate(state: PipelineState) -> dict[str, Any]:
-        """Ask the model for SQL and parse the structured reply."""
         question = state.get("question")
         today = state.get("today")
         schema_text = state.get("schema_text")
-
         if question is None or today is None or schema_text is None:
-            return {
-                "error": "Missing required input for SQL generation",
-                "error_category": "generation",
-            }
+            return {"error": "Missing required input", "error_category": "generation"}
+
+        attempt = state.get("attempts", 0) + 1
+        correction = None
+        error = state.get("error")
+        error_category = state.get("error_category")
+
+        if error and error_category and attempt > 1:
+            correction = correction_message(
+                error_category,
+                state.get("failed_sql"),
+                error,
+            )
 
         tokens = 0
-
         try:
-            user = build_user_prompt(question, schema_text, today)
+            user = build_user_prompt(question, schema_text, today, correction)
             response = deps.llm.complete(SYSTEM_PROMPT, user)
             tokens = response.input_tokens + response.output_tokens
             generated = parse_generated(response.text)
-
         except GenerationError as exc:
-            return {
-                "error": str(exc),
-                "error_category": "generation",
-                "tokens": tokens,
-            }
-
+            return _failed_attempt(state, attempt, "generation", str(exc), None, tokens)
         except Exception as exc:
-            return {
-                "error": f"LLM generation failed: {exc}",
-                "error_category": "generation",
-                "tokens": tokens,
-            }
+            return _failed_attempt(
+                state, attempt, "generation", f"LLM generation failed: {exc}", None, tokens
+            )
 
-        return {"generated": generated, "tokens": tokens}
+        return {
+            "generated": generated,
+            "attempts": attempt,
+            "tokens": state.get("tokens", 0) + tokens,
+            "error": None,
+            "error_category": None,
+            "failed_sql": None,
+        }
 
     def validate(state: PipelineState) -> dict[str, Any]:
-        """Check the generated SQL against the safety policy."""
         generated = state.get("generated")
-
         if generated is None:
-            return {
-                "error": "Generated query is missing",
-                "error_category": "validation",
-            }
-
+            return {"error": "Generated query is missing", "error_category": "validation"}
         try:
             validated = validate_sql(generated.sql, deps.policy)
         except ValidationError as exc:
-            return {"error": exc.message, "error_category": "validation"}
-
-        return {"validated": validated}
+            return _failed_attempt(
+                state, state.get("attempts", 1), "validation", exc.message, generated.sql, 0
+            )
+        return {"validated": validated, "error": None, "error_category": None}
 
     def execute(state: PipelineState) -> dict[str, Any]:
-        """Run the validated query through the executor."""
         validated = state.get("validated")
-
+        generated = state.get("generated")
         if validated is None:
-            return {
-                "error": "Validated query is missing",
-                "error_category": "database",
-            }
-
+            return {"error": "Validated query is missing", "error_category": "database"}
         try:
             result = run_query(deps.dsn, validated, deps.policy)
         except ExecutionError as exc:
-            return {"error": exc.message, "error_category": exc.category}
+            return _failed_attempt(
+                state,
+                state.get("attempts", 1),
+                exc.category,
+                exc.message,
+                generated.sql if generated else None,
+                0,
+            )
+        return {"result": result, "error": None, "error_category": None}
 
-        return {"result": result}
+    def retry(state: PipelineState) -> dict[str, Any]:
+        """Pass-through node. Routing decides whether the loop continues."""
+        return {}
 
     def format_answer(state: PipelineState) -> dict[str, Any]:
-        """Collapse the state into an Answer. Latency is filled in by answer()."""
         question = state.get("question", "")
         generated = state.get("generated")
         result = state.get("result")
-
         final_answer = Answer(
             question=question,
             sql=generated.sql if generated else None,
@@ -180,8 +198,9 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
             error_category=state.get("error_category"),
             tokens=state.get("tokens", 0),
             latency_ms=0.0,
+            attempts=state.get("attempts", 1),
+            attempt_log=tuple(state.get("attempt_log", [])),
         )
-
         return {"answer": final_answer}
 
     graph: StateGraph[PipelineState, None, PipelineState, PipelineState] = StateGraph(PipelineState)
@@ -190,39 +209,66 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
     graph.add_node("generate", generate)
     graph.add_node("validate", validate)
     graph.add_node("execute", execute)
+    graph.add_node("retry", retry)
     graph.add_node("format", format_answer)
 
     graph.add_edge(START, "load_schema")
+    graph.add_conditional_edges("load_schema", _after_load(), ["generate", "format"])
     graph.add_conditional_edges(
-        "load_schema",
-        _route_on_error("generate"),
-        ["generate", "format"],
+        "generate", _after_step("validate", deps.retry), ["validate", "retry", "format"]
     )
     graph.add_conditional_edges(
-        "generate",
-        _route_on_error("validate"),
-        ["validate", "format"],
+        "validate", _after_step("execute", deps.retry), ["execute", "retry", "format"]
     )
-    graph.add_conditional_edges(
-        "validate",
-        _route_on_error("execute"),
-        ["execute", "format"],
-    )
-    graph.add_conditional_edges(
-        "execute",
-        _route_on_error("format"),
-        ["format"],
-    )
+    graph.add_conditional_edges("execute", _after_step("format", deps.retry), ["format", "retry"])
+    graph.add_edge("retry", "generate")
     graph.add_edge("format", END)
 
     return graph.compile()
 
 
-def _route_on_error(next_node: str) -> Callable[[PipelineState], str]:
-    """Route to format when an error has been recorded."""
+def _failed_attempt(
+    state: PipelineState,
+    attempt: int,
+    category: str,
+    detail: str,
+    failed_sql: str | None,
+    tokens: int,
+) -> dict[str, Any]:
+    """Record a failure: the error, the attempt log entry, and the token count."""
+    log = list(state.get("attempt_log", []))
+    log.append(AttemptRecord(number=attempt, error_category=category, tokens=tokens))
+    return {
+        "error": detail,
+        "error_category": category,
+        "failed_sql": failed_sql,
+        "attempts": attempt,
+        "attempt_log": log,
+        "tokens": state.get("tokens", 0) + tokens,
+    }
+
+
+def _after_load() -> Callable[[PipelineState], str]:
+    def route(state: PipelineState) -> str:
+        return "format" if state.get("error") else "generate"
+
+    return route
+
+
+def _after_step(next_node: str, policy: RetryPolicy) -> Callable[[PipelineState], str]:
+    """Continue on success. On failure, retry if the policy allows, otherwise format."""
 
     def route(state: PipelineState) -> str:
-        return "format" if state.get("error") else next_node
+        if not state.get("error"):
+            return next_node
+        category = state.get("error_category", "")
+        if policy.should_retry(
+            category,
+            attempts=state.get("attempts", 1),
+            tokens=state.get("tokens", 0),
+        ):
+            return "retry"
+        return "format"
 
     return route
 
@@ -232,31 +278,10 @@ def answer(
     question: str,
     today: date | None = None,
 ) -> Answer:
-    """Answer one question end to end.
-
-    Args:
-        graph: A graph from build_graph.
-        question: The user's question.
-        today: Reference date. Defaults to the current date.
-
-    Returns:
-        An Answer, whether the question succeeded or failed.
-    """
+    """Answer one question end to end, including any correction attempts."""
     if not question.strip():
         raise ValueError("Question cannot be empty")
-
     started = perf_counter()
-
-    state = graph.invoke(
-        {
-            "question": question,
-            "today": today or date.today(),
-        }
-    )
-
+    state = graph.invoke({"question": question, "today": today or date.today()})
     elapsed_ms = (perf_counter() - started) * 1000
-
-    return replace(
-        state["answer"],
-        latency_ms=round(elapsed_ms, 1),
-    )
+    return replace(state["answer"], latency_ms=round(elapsed_ms, 1))

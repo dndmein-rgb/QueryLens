@@ -91,24 +91,11 @@ def _child_expressions(value: object) -> list[Expression]:
     return []
 
 
-def _collect_table_refs(
-    node: Expression,
-    visible: frozenset[str],
-) -> list[TableRef]:
+def _collect_table_refs(node: Expression, visible: frozenset[str]) -> list[TableRef]:
     """Walk the AST, tracking which CTE names are visible at each point.
 
-    Scope rules, matching PostgreSQL for non-recursive WITH:
-    - A CTE body sees only the CTEs defined before it in the same WITH.
-    - With WITH RECURSIVE, a CTE body also sees itself.
-    - The main body of the statement sees every CTE in its WITH.
-    - Nested queries inherit the names visible where they appear.
-
-    Args:
-        node: The subtree to walk.
-        visible: CTE names visible at `node`.
-
-    Returns:
-        Every table reference in the subtree, with its CTE resolution.
+    Non-recursive WITH: each CTE body sees earlier CTEs in the same WITH.
+    WITH RECURSIVE: a CTE body also sees itself. The main body sees all CTEs.
     """
     if isinstance(node, exp.Table):
         name = node.name.lower()
