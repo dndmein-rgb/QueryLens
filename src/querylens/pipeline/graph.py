@@ -18,7 +18,7 @@ from langgraph.graph.state import CompiledStateGraph
 
 from querylens.llm import LLM
 from querylens.pipeline.feedback import correction_message
-from querylens.pipeline.output import GeneratedQuery, GenerationError, parse_generated
+from querylens.pipeline.output import Clarification, GenerationError, SqlAnswer, parse_output
 from querylens.pipeline.policy import RetryPolicy
 from querylens.pipeline.prompt import SYSTEM_PROMPT, build_user_prompt
 from querylens.safety.errors import ExecutionError, ValidationError
@@ -34,7 +34,9 @@ class PipelineState(TypedDict, total=False):
     question: str
     today: date
     schema_text: str
-    generated: GeneratedQuery
+    session_answers: dict[str, str]
+    generated: SqlAnswer
+    clarification: Clarification
     validated: ValidatedQuery
     result: QueryResult
     error: str
@@ -63,7 +65,10 @@ class AttemptRecord:
 
 @dataclass(frozen=True)
 class Answer:
-    """The final output of one question, ready for the CLI, API, or evals."""
+    """The final output of one question, ready for the CLI, API, or evals.
+
+    Exactly one of ``sql`` or ``clarification`` is set on a successful turn.
+    """
 
     question: str
     sql: str | None
@@ -78,6 +83,7 @@ class Answer:
     latency_ms: float
     attempts: int = 1
     attempt_log: tuple[AttemptRecord, ...] = ()
+    clarification: Clarification | None = None
 
 
 @dataclass(frozen=True)
@@ -128,10 +134,16 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
 
         tokens = 0
         try:
-            user = build_user_prompt(question, schema_text, today, correction)
+            user = build_user_prompt(
+                question,
+                schema_text,
+                today,
+                correction,
+                state.get("session_answers"),
+            )
             response = deps.llm.complete(SYSTEM_PROMPT, user)
             tokens = response.input_tokens + response.output_tokens
-            generated = parse_generated(response.text)
+            parsed = parse_output(response.text)
         except GenerationError as exc:
             return _failed_attempt(state, attempt, "generation", str(exc), None, tokens)
         except Exception as exc:
@@ -139,14 +151,16 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
                 state, attempt, "generation", f"LLM generation failed: {exc}", None, tokens
             )
 
-        return {
-            "generated": generated,
+        base = {
             "attempts": attempt,
             "tokens": state.get("tokens", 0) + tokens,
             "error": None,
             "error_category": None,
             "failed_sql": None,
         }
+        if isinstance(parsed, Clarification):
+            return {**base, "clarification": parsed}
+        return {**base, "generated": parsed}
 
     def validate(state: PipelineState) -> dict[str, Any]:
         generated = state.get("generated")
@@ -186,6 +200,7 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
         question = state.get("question", "")
         generated = state.get("generated")
         result = state.get("result")
+        clarification = state.get("clarification")
         final_answer = Answer(
             question=question,
             sql=generated.sql if generated else None,
@@ -200,6 +215,7 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
             latency_ms=0.0,
             attempts=state.get("attempts", 1),
             attempt_log=tuple(state.get("attempt_log", [])),
+            clarification=clarification,
         )
         return {"answer": final_answer}
 
@@ -215,7 +231,7 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
     graph.add_edge(START, "load_schema")
     graph.add_conditional_edges("load_schema", _after_load(), ["generate", "format"])
     graph.add_conditional_edges(
-        "generate", _after_step("validate", deps.retry), ["validate", "retry", "format"]
+        "generate", _after_generate(deps.retry), ["validate", "retry", "format"]
     )
     graph.add_conditional_edges(
         "validate", _after_step("execute", deps.retry), ["execute", "retry", "format"]
@@ -273,15 +289,53 @@ def _after_step(next_node: str, policy: RetryPolicy) -> Callable[[PipelineState]
     return route
 
 
+def _after_generate(policy: RetryPolicy) -> Callable[[PipelineState], str]:
+    """Route a generation result: clarifications end the turn, SQL goes to validate."""
+
+    def route(state: PipelineState) -> str:
+        if state.get("clarification") is not None:
+            return "format"
+        if state.get("error"):
+            category = state.get("error_category", "")
+            if policy.should_retry(
+                category,
+                attempts=state.get("attempts", 1),
+                tokens=state.get("tokens", 0),
+            ):
+                return "retry"
+            return "format"
+        return "validate"
+
+    return route
+
+
 def answer(
     graph: PipelineGraph,
     question: str,
     today: date | None = None,
+    session_answers: dict[str, str] | None = None,
 ) -> Answer:
-    """Answer one question end to end, including any correction attempts."""
+    """Answer one question end to end, including any correction attempts.
+
+    Args:
+        graph: The compiled pipeline.
+        question: The user's question.
+        today: Reference date for relative periods. Defaults to the real date.
+        session_answers: Earlier clarification answers for this session. Passed
+            to the model. The dict is not mutated.
+
+    Returns:
+        The `Answer` for this turn.
+    """
     if not question.strip():
         raise ValueError("Question cannot be empty")
     started = perf_counter()
-    state = graph.invoke({"question": question, "today": today or date.today()})
+    state = graph.invoke(
+        {
+            "question": question,
+            "today": today or date.today(),
+            "session_answers": dict(session_answers or {}),
+        }
+    )
     elapsed_ms = (perf_counter() - started) * 1000
     return replace(state["answer"], latency_ms=round(elapsed_ms, 1))

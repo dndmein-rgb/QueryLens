@@ -98,6 +98,8 @@ def _eval(settings: Settings, gold: Path) -> int:
     print(f"model:               {settings.provider}/{settings.model}")
     print(f"cases:               {report['total']}")
     print(f"execution accuracy:  {report['execution_accuracy']:.1%}")
+    print(f"clarification precision: {report['clarification_precision']}")
+    print(f"clarification recall:    {report['clarification_recall']}")
     print(f"validation rejects:  {report['validation_rejection_rate']:.1%}")
     print(f"errors by category:  {report['errors_by_category']}")
     print(f"median latency:      {report['median_latency_ms']} ms")
@@ -112,6 +114,11 @@ def print_answer(result: Answer) -> None:
     Args:
         result: The answer to display.
     """
+    if result.clarification is not None:
+        print(f"Clarification needed: {result.clarification.question}")
+        for number, option in enumerate(result.clarification.options, start=1):
+            print(f"  {number}. {option}")
+        return
     if result.sql:
         print(f"SQL:\n  {result.sql}\n")
     if result.explanation:

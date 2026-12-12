@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal
 
 
 @dataclass(frozen=True)
@@ -12,11 +13,14 @@ class GoldCase:
     """One evaluation case.
 
     Attributes:
-        id: A unique, stable identifier. Reports refer to cases by this id.
+        id: A unique, stable identifier.
         category: A grouping label such as ``easy``, ``date_range``, or ``trap``.
         question: The natural-language question put to the pipeline.
         reference_sql: The hand-written correct query. Its result is the oracle.
-        ordered: True if row order is part of the answer, such as a time series.
+            For clarify cases this is the query that would apply after the user
+            picks the correct option.
+        ordered: True if row order is part of the answer.
+        expect: ``"sql"`` if the model should answer, ``"clarify"`` if it should ask.
     """
 
     id: str
@@ -24,6 +28,7 @@ class GoldCase:
     question: str
     reference_sql: str
     ordered: bool = False
+    expect: Literal["sql", "clarify"] = "sql"
 
 
 def load_gold(path: Path) -> list[GoldCase]:
