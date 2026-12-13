@@ -33,6 +33,7 @@ class QueryRequest(BaseModel):
 
     question: str = Field(min_length=1, max_length=500)
     database_id: str = Field(default="sample", max_length=64)
+    clarifications: list[str] = Field(default_factory=list, max_length=5)
 
 
 class QueryResponse(BaseModel):
@@ -50,6 +51,8 @@ class QueryResponse(BaseModel):
     truncated: bool
     error: str | None
     error_category: str | None
+    clarification: str | None = None
+    clarification_options: list[str] = Field(default_factory=list)
     tokens: int
     latency_ms: float
 
@@ -106,7 +109,7 @@ def create_app(
                 status_code=404,
                 detail=f"unknown database_id {req.database_id!r}",
             )
-        result = answer(graph, req.question)
+        result = answer(graph, req.question, clarifications=req.clarifications)
         return QueryResponse(
             sql=result.sql,
             explanation=result.explanation,
@@ -116,6 +119,8 @@ def create_app(
             truncated=result.truncated,
             error=result.error,
             error_category=result.error_category,
+            clarification=result.clarification_question,
+            clarification_options=list(result.clarification_options),
             tokens=result.tokens,
             latency_ms=result.latency_ms,
         )
