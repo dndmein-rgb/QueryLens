@@ -6,9 +6,16 @@ import argparse
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 from querylens.app import make_cache, make_graph
 from querylens.config import Settings, load_settings
+from querylens.evals.conversations import (
+    CONVERSATIONS,
+    load_conversations,
+    run_conversation,
+    summarize,
+)
 from querylens.llm import LLMError, build_llm
 from querylens.pipeline.graph import Answer, answer
 
@@ -102,6 +109,14 @@ def _chat(settings: Settings, db: str, session_id: str | None) -> int:
     return run_chat(settings, db, session_id)
 
 
+def _run_conversations(settings: Settings) -> dict[str, Any]:
+    """Run the multi-turn gold file. Imported lazily, like the single-question eval."""
+
+    llm = build_llm(settings.provider, settings.model)
+    cases = load_conversations(CONVERSATIONS)
+    return summarize([run_conversation(settings, llm, c) for c in cases])
+
+
 def _eval(settings: Settings, gold: Path) -> int:
     """Run the evaluation harness and print the headline metrics.
 
@@ -129,6 +144,12 @@ def _eval(settings: Settings, gold: Path) -> int:
     print(f"tokens per question: {report['tokens_per_question']}")
     print(f"recovery by category: {report['recovery_by_category']}")
     print(f"ambiguity:           {report['ambiguity']}")
+    conversations = _run_conversations(settings)
+    print(
+        f"conversations:{conversations['conversations_passed']}/"
+        f"{conversations['conversations']} passed"
+    )
+    print(f"consistency rate:    {conversations['consistency_rate']}")
     return 0
 
 
