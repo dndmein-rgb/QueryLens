@@ -1,7 +1,7 @@
-"""Prompt construction for SQL generation and clarification.
+"""Prompt construction for SQL generation, clarification, and follow-ups.
 
-The system prompt holds rules and examples, which stay constant. The user
-message holds the reference date, schema, prior user clarifications, and the
+The system prompt holds rules and examples. The user message holds the
+reference date, schema, prior clarification answers, prior turns, and the
 question, which change per call.
 """
 
@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 from collections.abc import Sequence
 from datetime import date
+
+from querylens.pipeline.session import Turn
 
 #: Worked examples. Each targets a failure mode we have seen or expect.
 EXAMPLES: tuple[tuple[str, dict[str, object]], ...] = (
@@ -27,6 +29,7 @@ EXAMPLES: tuple[tuple[str, dict[str, object]], ...] = (
                 "shipped and delivered orders, so cancelled orders are excluded."
             ),
             "assumptions": ["Revenue means the sum of payment amounts."],
+            "builds_on_previous": False,
         },
     ),
     (
@@ -40,6 +43,7 @@ EXAMPLES: tuple[tuple[str, dict[str, object]], ...] = (
             ),
             "explanation": "Counts orders with status 'cancelled' placed in 2025.",
             "assumptions": ["The year is calendar year 2025."],
+            "builds_on_previous": False,
         },
     ),
     (
@@ -52,6 +56,7 @@ EXAMPLES: tuple[tuple[str, dict[str, object]], ...] = (
             ),
             "explanation": "Totals returned quantity for each return reason.",
             "assumptions": [],
+            "builds_on_previous": False,
         },
     ),
     (
@@ -76,7 +81,8 @@ or into one clarifying question when the question cannot be answered safely as a
 
 Rules:
 - Return ONLY one JSON object, in one of two shapes:
-  {{"kind": "sql", "sql": "...", "explanation": "...", "assumptions": [...]}}
+  {{"kind": "sql", "sql": "...", "explanation": "...", "assumptions": [...],
+  "builds_on_previous": false}}
   {{"kind": "clarify", "question": "...", "options": ["...", "..."]}}
   No prose outside the JSON and no markdown fences.
 - Write exactly one SELECT statement. Never write INSERT, UPDATE, DELETE, DDL, SET, or COPY.
@@ -95,11 +101,32 @@ Rules:
 - A clarify reply asks exactly one question, with two to four short options. A clarify
   reply never contains sql.
 - If the user has already answered clarifications below, follow those answers and do not ask again.
+- If the question refers to an earlier turn, such as "break that down by month" or
+  "same for premium customers", start from that turn's SQL. Keep its metric definitions
+  unchanged and change only what the user asked for. Set "builds_on_previous" to true.
+  Otherwise set it to false.
 
 Examples:
 
 {_EXAMPLE_TEXT}
 """
+
+
+def format_history(turns: Sequence[Turn]) -> str:
+    """Render prior turns as text for the prompt. Rows are never included.
+
+    Args:
+        turns: Answered turns, oldest first.
+
+    Returns:
+        One block per turn, separated by blank lines.
+    """
+    blocks = [
+        f"Turn {number}\nQuestion: {turn.question}\nSQL: {turn.sql}\n"
+        f"Columns: {', '.join(turn.columns)}\nRows returned: {turn.row_count}"
+        for number, turn in enumerate(turns, start=1)
+    ]
+    return "\n\n".join(blocks)
 
 
 def build_user_prompt(
@@ -108,6 +135,7 @@ def build_user_prompt(
     today: date,
     correction: str | None = None,
     clarifications: Sequence[str] = (),
+    history: Sequence[Turn] = (),
 ) -> str:
     """Assemble the per-question message.
 
@@ -117,6 +145,7 @@ def build_user_prompt(
         today: The reference date used to resolve relative periods.
         correction: Feedback from a previous failed attempt, or None on the first try.
         clarifications: The user's earlier answers to clarifying questions in this session.
+        history: Prior turns in this session, oldest first.
 
     Returns:
         The user message to send alongside `SYSTEM_PROMPT`.
@@ -127,6 +156,8 @@ def build_user_prompt(
     if clarifications:
         notes = "\n".join(f"- {note}" for note in clarifications)
         base += f"User clarifications (authoritative, do not ask again):\n{notes}\n\n"
+    if history:
+        base += f"Previous turns in this session (oldest first):\n{format_history(history)}\n\n"
     if correction:
         base += f"{correction}\n\n"
     return base + "Return the JSON object only."

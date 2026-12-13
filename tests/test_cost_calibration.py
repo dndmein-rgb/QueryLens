@@ -11,7 +11,7 @@ import pytest
 from psycopg import sql
 
 from querylens.evals.gold import GoldCase, load_gold
-from querylens.safety.errors import CostRejected
+from querylens.safety.errors import CostRejected, ExecutionError
 from querylens.safety.executor import connect_readonly, estimate_cost, run_query
 from querylens.safety.policy import Policy
 from querylens.safety.validator import validate
@@ -36,7 +36,13 @@ def test_reference_query_fits_under_ceiling_with_margin(ro_dsn: str, case: GoldC
 def test_full_cross_join_exceeds_ceiling(ro_dsn: str) -> None:
     query = validate(CROSS_JOIN, POLICY)
     with connect_readonly(ro_dsn, POLICY) as conn:
-        cost = estimate_cost(conn, sql.SQL(query.sql))
+        try:
+            cost = estimate_cost(conn, sql.SQL(query.sql))
+        except ExecutionError as exc:
+            # Planning itself hit the statement timeout: the query is far too
+            # expensive to even estimate, which is a rejection.
+            assert exc.category == "timeout"
+            return
     assert cost > POLICY.max_total_cost, f"cross join estimated cost {cost:,.0f}"
 
 

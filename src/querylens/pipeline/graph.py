@@ -21,6 +21,7 @@ from querylens.pipeline.feedback import correction_message
 from querylens.pipeline.output import Clarification, GeneratedQuery, GenerationError, parse_reply
 from querylens.pipeline.policy import RetryPolicy
 from querylens.pipeline.prompt import SYSTEM_PROMPT, build_user_prompt
+from querylens.pipeline.session import Turn
 from querylens.safety.errors import ExecutionError, ValidationError
 from querylens.safety.executor import QueryResult, run_query
 from querylens.safety.policy import Policy
@@ -34,6 +35,7 @@ class PipelineState(TypedDict, total=False):
     question: str
     today: date
     clarifications: list[str]
+    history: list[Turn]
     schema_text: str
     generated: GeneratedQuery
     clarification: Clarification
@@ -142,6 +144,7 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
                 today,
                 correction,
                 state.get("clarifications", []),
+                state.get("history", []),
             )
             response = deps.llm.complete(SYSTEM_PROMPT, user)
             tokens = response.input_tokens + response.output_tokens
@@ -341,6 +344,7 @@ def answer(
     question: str,
     today: date | None = None,
     clarifications: Sequence[str] = (),
+    history: Sequence[Turn] = (),
 ) -> Answer:
     """Answer one question end to end, including any correction attempts.
 
@@ -361,6 +365,7 @@ def answer(
             "question": question,
             "today": today or date.today(),
             "clarifications": list(clarifications),
+            "history": list(history),
         }
     )
     elapsed_ms = (perf_counter() - started) * 1000
