@@ -17,3 +17,10 @@ def test_every_reference_query_passes_the_policy():
     """A reference that the validator rejects would make the eval unscoreable."""
     for case in load_gold(GOLD):
         validate(case.reference_sql)
+
+
+def test_ambiguity_cases_are_labelled_for_clarification():
+    cases = load_gold(GOLD)
+    clarify = [c for c in cases if c.expects == "clarify"]
+    assert len(clarify) >= 2
+    assert all(c.category == "ambiguity" for c in clarify)

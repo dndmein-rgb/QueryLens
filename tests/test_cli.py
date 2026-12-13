@@ -24,6 +24,7 @@ def _graph_with_stub_schema(
     llm: LLM,
     policy: Policy,
     sample_allowlist: Iterable[tuple[str, str]],
+    cache: object | None = None,
 ) -> PipelineGraph:
     """Stand in for make_graph so tests do not need schema introspection."""
     return real_make_graph(

@@ -198,11 +198,12 @@ def build_llm(provider: Provider, model: str, max_tokens: int = 1024) -> LangCha
 class ScriptedLLM:
     """A test double that returns canned responses in order.
 
-    Every call is recorded in `calls`, so tests can assert how many times the
-    model was invoked.
+    Replies are returned in order. When only one reply is left, it repeats,
+    which matches a model that keeps making the same mistake. An empty script
+    returns ``"{}"``. Every call is recorded in `calls`.
 
     Args:
-        responses: Reply texts, returned one per call. Once exhausted, returns ``"{}"``.
+        responses: Reply texts, consumed in order.
     """
 
     responses: list[str]
@@ -211,5 +212,10 @@ class ScriptedLLM:
     def complete(self, system: str, user: str) -> LLMResponse:
         """Record the call and return the next scripted reply."""
         self.calls.append((system, user))
-        text = self.responses.pop(0) if self.responses else "{}"
+        if len(self.responses) > 1:
+            text = self.responses.pop(0)
+        elif self.responses:
+            text = self.responses[0]
+        else:
+            text = "{}"
         return LLMResponse(text=text, input_tokens=0, output_tokens=0)

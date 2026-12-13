@@ -42,6 +42,7 @@ _FORBIDDEN_NODE_NAMES = (
     "Copy",
     "Describe",
 )
+
 FORBIDDEN_NODES: tuple[type, ...] = tuple(
     cls for name in _FORBIDDEN_NODE_NAMES if (cls := getattr(exp, name, None)) is not None
 )
@@ -93,72 +94,88 @@ class ValidatedQuery:
 
 @dataclass(frozen=True)
 class TableRef:
-    """One table reference found in the AST.
+    """A real (non-CTE) table reference found in the AST.
 
     Attributes:
         name: Lowercase table name.
         schema: Lowercase schema qualifier, empty if unqualified.
         catalog: Lowercase catalog qualifier, empty if absent.
-        is_cte: True if this reference resolves to a CTE visible at this point
-            in the query. Only unqualified names can be CTE references.
     """
 
     name: str
     schema: str
     catalog: str
-    is_cte: bool
 
 
-def _child_expressions(value: object) -> list[Expression]:
+def _children(value: object) -> list[Expression]:
     """Return the expression children held in one AST argument slot."""
     if isinstance(value, Expression):
         return [value]
     if isinstance(value, list):
-        items = cast(list[object], value)
-        return [item for item in items if isinstance(item, Expression)]
+        return [item for item in value if isinstance(item, Expression)]
     return []
 
 
-def _collect_table_refs(node: Expression, visible: frozenset[str]) -> list[TableRef]:
-    """Walk the AST, tracking which CTE names are visible at each point.
+def _collect_table_refs(
+    node: Expression,
+    visible: frozenset[str],
+    out: list[TableRef],
+) -> None:
+    """Walk the AST, collecting table references that are not CTE names.
 
-    A CTE name is visible to a table reference when the reference is unqualified
-    and the name was defined by a WITH clause that encloses the reference.
+    Scope rules:
+    - The CTEs of a WITH clause are visible to the query that owns the clause.
+    - In a non-recursive WITH, CTE k sees only CTEs 0..k-1.
+    - In a RECURSIVE WITH, CTE k also sees itself.
+    - An unqualified table name is a CTE reference only when it is visible.
+      Qualified names always refer to real tables.
+
+    Args:
+        node: The current AST node.
+        visible: CTE names visible at this node, lowercase.
+        out: Accumulates the real table references found.
     """
     if isinstance(node, exp.Table):
         name = node.name.lower()
         schema = node.db.lower()
         catalog = node.catalog.lower()
-        is_cte = not schema and not catalog and name in visible
-        return [TableRef(name=name, schema=schema, catalog=catalog, is_cte=is_cte)]
+        if not schema and not catalog and name in visible:
+            return
+        out.append(TableRef(name=name, schema=schema, catalog=catalog))
+        return
 
-    refs: list[TableRef] = []
     scope = visible
 
-    with_clause = node.args.get("with")
-    if isinstance(with_clause, exp.With):
+    # Find the WITH clause by type, not by argument key, so this does not
+    # depend on how sqlglot names the slot.
+    with_clause: exp.With | None = None
+    for value in node.args.values():
+        if isinstance(value, exp.With):
+            with_clause = value
+            break
+
+    if with_clause is not None:
         recursive = bool(with_clause.args.get("recursive"))
         for cte in with_clause.expressions:
             alias = cte.alias.lower()
             body_scope = (scope | {alias}) if recursive else scope
-            refs.extend(_collect_table_refs(cte.this, body_scope))
+            _collect_table_refs(cte.this, body_scope, out)
             scope = scope | {alias}
 
-    for key, value in node.args.items():
-        if key == "with":
+    for value in node.args.values():
+        if value is with_clause:
             continue
-        for child in _child_expressions(value):
-            refs.extend(_collect_table_refs(child, scope))
-    return refs
+        for child in _children(value):
+            _collect_table_refs(child, scope, out)
 
 
 def validate(sql_text: str, policy: Policy | None = None) -> ValidatedQuery:
     """Check that `sql_text` is one safe, read-only SELECT under `policy`.
 
     Checks run in this order: non-empty, parseable, exactly one statement,
-    root is a SELECT (or UNION), no forbidden node anywhere, CTE names not
-    reserved, every table reference allowed under scope-aware CTE resolution,
-    every function allowed.
+    root is a SELECT (or UNION), no forbidden node anywhere, no clock
+    functions, CTE names not reserved, every table reference allowed under
+    scope-aware CTE resolution, every function allowed.
 
     Args:
         sql_text: The SQL string produced by the model.
@@ -178,14 +195,19 @@ def validate(sql_text: str, policy: Policy | None = None) -> ValidatedQuery:
     try:
         parsed = sqlglot.parse(sql_text, read=DIALECT)
     except (ParseError, TokenError) as exc:
-        raise ValidationError(RuleCode.PARSE_ERROR, f"could not parse SQL: {exc}") from exc
+        raise ValidationError(
+            RuleCode.PARSE_ERROR,
+            f"could not parse SQL: {exc}",
+        ) from exc
 
-    statements = [s for s in parsed if s is not None]
+    statements = [statement for statement in parsed if statement is not None]
+
     if len(statements) != 1:
         raise ValidationError(
             RuleCode.NOT_SINGLE_STATEMENT,
             f"expected exactly one statement, found {len(statements)}",
         )
+
     tree = statements[0]
 
     if not isinstance(tree, exp.Select | exp.Union):
@@ -195,12 +217,15 @@ def validate(sql_text: str, policy: Policy | None = None) -> ValidatedQuery:
         )
 
     forbidden = next(tree.find_all(*FORBIDDEN_NODES), None)
+
     if forbidden is not None:
         raise ValidationError(
             RuleCode.FORBIDDEN_NODE,
             f"{type(forbidden).__name__} is not allowed inside a query",
         )
+
     clock = next(tree.find_all(*CLOCK_NODES), None)
+
     if clock is not None:
         raise ValidationError(
             RuleCode.FUNCTION_DENIED,
@@ -209,45 +234,59 @@ def validate(sql_text: str, policy: Policy | None = None) -> ValidatedQuery:
 
     for cte in tree.find_all(exp.CTE):
         alias = cte.alias.lower()
+
         if alias.startswith(RESERVED_PREFIXES):
             raise ValidationError(
                 RuleCode.TABLE_NOT_ALLOWED,
                 f"CTE name {alias!r} uses a reserved prefix",
             )
 
+    refs: list[TableRef] = []
+    _collect_table_refs(tree, frozenset(), refs)
+
     tables: set[str] = set()
-    for ref in _collect_table_refs(tree, frozenset()):
+
+    for ref in refs:
         if ref.catalog:
             raise ValidationError(
                 RuleCode.TABLE_NOT_ALLOWED,
                 f"catalog {ref.catalog!r} is not allowed",
             )
+
         if ref.schema not in ALLOWED_SCHEMAS:
             raise ValidationError(
                 RuleCode.TABLE_NOT_ALLOWED,
                 f"schema {ref.schema!r} is not allowed",
             )
-        if ref.is_cte:
-            continue
+
         if ref.name not in policy.allowed_tables:
             raise ValidationError(
                 RuleCode.TABLE_NOT_ALLOWED,
                 f"table {ref.name!r} is not allowed",
             )
+
         tables.add(ref.name)
 
     functions: set[str] = set()
+
     for func in tree.find_all(exp.Func):
         if isinstance(func, OPERATOR_NODES):
             continue
+
         name = _function_name(func)
+
         if name in policy.denied_functions:
-            raise ValidationError(RuleCode.FUNCTION_DENIED, f"function {name!r} is denied")
+            raise ValidationError(
+                RuleCode.FUNCTION_DENIED,
+                f"function {name!r} is denied",
+            )
+
         if name not in policy.allowed_functions:
             raise ValidationError(
                 RuleCode.FUNCTION_NOT_ALLOWED,
                 f"function {name!r} is not on the allowlist",
             )
+
         functions.add(name)
 
     # The single trust boundary: every rule above has passed, and this is the
@@ -270,4 +309,5 @@ def _function_name(func: exp.Func) -> str:
     """
     if isinstance(func, exp.Anonymous):
         return str(func.this).lower()
+
     return func.sql_name().lower()

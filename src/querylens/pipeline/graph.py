@@ -1,13 +1,13 @@
 """The LangGraph workflow: load schema, generate, validate, execute, format.
 
-Each node reads from and writes to a shared PipelineState. A failure at any
-step records error and error_category and routes to format, which always runs
-last. There are no loops in Phase 1.
+Phase 2 M6 adds a terminal branch. Generation may return a clarifying question
+instead of SQL. That branch routes straight to format, so validate and execute
+are never reached and an answer can never contain both a question and results.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date
 from time import perf_counter
@@ -18,7 +18,7 @@ from langgraph.graph.state import CompiledStateGraph
 
 from querylens.llm import LLM
 from querylens.pipeline.feedback import correction_message
-from querylens.pipeline.output import GeneratedQuery, GenerationError, parse_generated
+from querylens.pipeline.output import Clarification, GeneratedQuery, GenerationError, parse_reply
 from querylens.pipeline.policy import RetryPolicy
 from querylens.pipeline.prompt import SYSTEM_PROMPT, build_user_prompt
 from querylens.safety.errors import ExecutionError, ValidationError
@@ -33,8 +33,10 @@ class PipelineState(TypedDict, total=False):
 
     question: str
     today: date
+    clarifications: list[str]
     schema_text: str
     generated: GeneratedQuery
+    clarification: Clarification
     validated: ValidatedQuery
     result: QueryResult
     error: str
@@ -63,7 +65,11 @@ class AttemptRecord:
 
 @dataclass(frozen=True)
 class Answer:
-    """The final output of one question, ready for the CLI, API, or evals."""
+    """The final output of one question, ready for the CLI, API, or evals.
+
+    A clarifying answer has ``clarification_question`` set, no SQL, no rows,
+    and no error. The caller should ask the user and call again with the reply.
+    """
 
     question: str
     sql: str | None
@@ -78,6 +84,8 @@ class Answer:
     latency_ms: float
     attempts: int = 1
     attempt_log: tuple[AttemptRecord, ...] = ()
+    clarification_question: str | None = None
+    clarification_options: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -128,10 +136,16 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
 
         tokens = 0
         try:
-            user = build_user_prompt(question, schema_text, today, correction)
+            user = build_user_prompt(
+                question,
+                schema_text,
+                today,
+                correction,
+                state.get("clarifications", []),
+            )
             response = deps.llm.complete(SYSTEM_PROMPT, user)
             tokens = response.input_tokens + response.output_tokens
-            generated = parse_generated(response.text)
+            reply = parse_reply(response.text)
         except GenerationError as exc:
             return _failed_attempt(state, attempt, "generation", str(exc), None, tokens)
         except Exception as exc:
@@ -139,10 +153,21 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
                 state, attempt, "generation", f"LLM generation failed: {exc}", None, tokens
             )
 
+        spent = state.get("tokens", 0) + tokens
+        if isinstance(reply, Clarification):
+            # Not an error: no correction loop, no execution. Routing sends this to format.
+            return {
+                "clarification": reply,
+                "attempts": attempt,
+                "tokens": spent,
+                "error": None,
+                "error_category": None,
+                "failed_sql": None,
+            }
         return {
-            "generated": generated,
+            "generated": reply,
             "attempts": attempt,
-            "tokens": state.get("tokens", 0) + tokens,
+            "tokens": spent,
             "error": None,
             "error_category": None,
             "failed_sql": None,
@@ -184,6 +209,32 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
 
     def format_answer(state: PipelineState) -> dict[str, Any]:
         question = state.get("question", "")
+        attempts = state.get("attempts", 1)
+        attempt_log = tuple(state.get("attempt_log", []))
+        tokens = state.get("tokens", 0)
+
+        clarification = state.get("clarification")
+        if clarification is not None:
+            return {
+                "answer": Answer(
+                    question=question,
+                    sql=None,
+                    explanation="",
+                    assumptions=(),
+                    columns=(),
+                    rows=(),
+                    truncated=False,
+                    error=None,
+                    error_category=None,
+                    tokens=tokens,
+                    latency_ms=0.0,
+                    attempts=attempts,
+                    attempt_log=attempt_log,
+                    clarification_question=clarification.question,
+                    clarification_options=tuple(clarification.options),
+                )
+            }
+
         generated = state.get("generated")
         result = state.get("result")
         final_answer = Answer(
@@ -196,10 +247,10 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
             truncated=result.truncated if result else False,
             error=state.get("error"),
             error_category=state.get("error_category"),
-            tokens=state.get("tokens", 0),
+            tokens=tokens,
             latency_ms=0.0,
-            attempts=state.get("attempts", 1),
-            attempt_log=tuple(state.get("attempt_log", [])),
+            attempts=attempts,
+            attempt_log=attempt_log,
         )
         return {"answer": final_answer}
 
@@ -215,7 +266,7 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
     graph.add_edge(START, "load_schema")
     graph.add_conditional_edges("load_schema", _after_load(), ["generate", "format"])
     graph.add_conditional_edges(
-        "generate", _after_step("validate", deps.retry), ["validate", "retry", "format"]
+        "generate", _after_generate(deps.retry), ["validate", "retry", "format"]
     )
     graph.add_conditional_edges(
         "validate", _after_step("execute", deps.retry), ["execute", "retry", "format"]
@@ -255,6 +306,18 @@ def _after_load() -> Callable[[PipelineState], str]:
     return route
 
 
+def _after_generate(policy: RetryPolicy) -> Callable[[PipelineState], str]:
+    """A clarification ends the run. Otherwise, follow the normal failure routing."""
+    proceed = _after_step("validate", policy)
+
+    def route(state: PipelineState) -> str:
+        if state.get("clarification") is not None:
+            return "format"
+        return proceed(state)
+
+    return route
+
+
 def _after_step(next_node: str, policy: RetryPolicy) -> Callable[[PipelineState], str]:
     """Continue on success. On failure, retry if the policy allows, otherwise format."""
 
@@ -277,11 +340,28 @@ def answer(
     graph: PipelineGraph,
     question: str,
     today: date | None = None,
+    clarifications: Sequence[str] = (),
 ) -> Answer:
-    """Answer one question end to end, including any correction attempts."""
+    """Answer one question end to end, including any correction attempts.
+
+    Args:
+        graph: The compiled pipeline.
+        question: The natural-language question.
+        today: Reference date. Defaults to the real date.
+        clarifications: The user's earlier answers in this session, passed to the model.
+
+    Returns:
+        An `Answer`. It may be a result, an error, or a clarifying question.
+    """
     if not question.strip():
         raise ValueError("Question cannot be empty")
     started = perf_counter()
-    state = graph.invoke({"question": question, "today": today or date.today()})
+    state = graph.invoke(
+        {
+            "question": question,
+            "today": today or date.today(),
+            "clarifications": list(clarifications),
+        }
+    )
     elapsed_ms = (perf_counter() - started) * 1000
     return replace(state["answer"], latency_ms=round(elapsed_ms, 1))

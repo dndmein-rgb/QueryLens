@@ -103,6 +103,7 @@ def _eval(settings: Settings, gold: Path) -> int:
     print(f"median latency:      {report['median_latency_ms']} ms")
     print(f"tokens per question: {report['tokens_per_question']}")
     print(f"recovery by category: {report['recovery_by_category']}")
+    print(f"ambiguity:           {report['ambiguity']}")
     return 0
 
 
@@ -112,12 +113,18 @@ def print_answer(result: Answer) -> None:
     Args:
         result: The answer to display.
     """
+
     if result.sql:
         print(f"SQL:\n  {result.sql}\n")
     if result.explanation:
         print(f"Explanation: {result.explanation}")
     for item in result.assumptions:
         print(f"Assumption:  {item}")
+    if result.clarification_question:
+        print(f"Clarification needed: {result.clarification_question}")
+        for number, option in enumerate(result.clarification_options, start=1):
+            print(f"  {number}. {option}")
+        return
     if result.error:
         print(f"\nError [{result.error_category}]: {result.error}")
         return

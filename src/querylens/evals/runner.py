@@ -40,14 +40,18 @@ class CaseOutcome:
     Attributes:
         case_id: The gold case id.
         category: The gold case category.
-        status: ``correct``, ``wrong_result``, or ``error``.
-        error_category: The pipeline's error category, or None.
+        status: ``correct``, ``wrong_result``, ``error``, ``missed_clarify``,
+            or ``unnecessary_clarify``.
+        error_category: The pipeline's final error category, or None.
         predicted_sql: The SQL the model produced, or None.
         latency_ms: End-to-end time for the question.
-        tokens: Generation tokens used.
+        tokens: Generation tokens used across all attempts.
         attempts: Number of generation attempts made.
         first_failure: Category of the first failed attempt, or None if
         the first attempt succeeded.
+        expects: What the case expected, ``sql`` or ``clarify``.
+        clarified: True if the pipeline asked a clarifying question.
+        asked: True if the model returned a clarifying question.
     """
 
     case_id: str
@@ -59,10 +63,13 @@ class CaseOutcome:
     tokens: int
     attempts: int
     first_failure: str | None
+    expects: str = "sql"
+    clarified: bool = False
+    asked: bool = False
 
 
 def _run_case(graph: PipelineGraph, settings: Settings, case: GoldCase) -> CaseOutcome:
-    """Score one case against its reference result.
+    """Score one case: SQL correctness for sql cases, clarification for clarify cases.
 
     Args:
         graph: The compiled pipeline.
@@ -70,7 +77,7 @@ def _run_case(graph: PipelineGraph, settings: Settings, case: GoldCase) -> CaseO
         case: The case to score.
 
     Returns:
-        The outcome for this case, including retry history.
+        The outcome for this case.
     """
     try:
         reference = validate(case.reference_sql, settings.policy)
@@ -79,14 +86,20 @@ def _run_case(graph: PipelineGraph, settings: Settings, case: GoldCase) -> CaseO
         raise GoldSetError(f"case {case.id}: reference SQL failed: {exc}") from exc
 
     result = answer(graph, case.question, REFERENCE_DATE)
-    if result.error is not None:
+    clarified = result.clarification_question is not None
+    first_failure = result.attempt_log[0].error_category if result.attempt_log else None
+
+    if case.expects == "clarify":
+        status = "correct" if clarified else "missed_clarification"
+    elif clarified:
+        status = "false_clarification"
+    elif result.error is not None:
         status = "error"
     elif results_match(expected.rows, result.rows, ordered=case.ordered):
         status = "correct"
     else:
         status = "wrong_result"
 
-    first_failure = result.attempt_log[0].error_category if result.attempt_log else None
     return CaseOutcome(
         case_id=case.id,
         category=case.category,
@@ -97,7 +110,44 @@ def _run_case(graph: PipelineGraph, settings: Settings, case: GoldCase) -> CaseO
         tokens=result.tokens,
         attempts=result.attempts,
         first_failure=first_failure,
+        expects=case.expects,
+        clarified=clarified,
     )
+
+
+def clarification_precision(outcomes: list[CaseOutcome]) -> float | None:
+    """Of the questions the model asked about, how many needed asking?
+
+    Low precision means the model asks too often. None if it never asked.
+
+    Args:
+        outcomes: One outcome per case.
+
+    Returns:
+        A ratio from 0 to 1, or None if there were no clarifications.
+    """
+    asked = [o for o in outcomes if o.asked]
+    if not asked:
+        return None
+    needed = sum(o.status == "correct" and o.category == "ambiguity" for o in asked)
+    return round(needed / len(asked), 3)
+
+
+def clarification_recall(outcomes: list[CaseOutcome]) -> float | None:
+    """Of the questions that needed asking, how many did the model ask?
+
+    Low recall means the model guesses when it should ask. None if no case needed a question.
+
+    Args:
+        outcomes: One outcome per case.
+
+    Returns:
+        A ratio from 0 to 1, or None if no case expected a clarification.
+    """
+    needed = [o for o in outcomes if o.category == "ambiguity"]
+    if not needed:
+        return None
+    return round(sum(o.asked for o in needed) / len(needed), 3)
 
 
 def run_eval(
@@ -159,9 +209,12 @@ def summarize(outcomes: list[CaseOutcome], git_rev: str) -> dict[str, Any]:
         "git_rev": git_rev,
         "total": total,
         "execution_accuracy": round(correct / total, 3),
+        "clarification_precision": clarification_precision(outcomes),
+        "clarification_recall": clarification_recall(outcomes),
         "validation_rejection_rate": round(rejected / total, 3),
         "errors_by_category": dict(errors),
         "recovery_by_category": recovery_by_category(outcomes),
+        "ambiguity": ambiguity_metrics(outcomes),
         "median_latency_ms": statistics.median([o.latency_ms for o in outcomes]),
         "tokens_per_question": round(sum(o.tokens for o in outcomes) / total, 1),
         "cases": [asdict(o) for o in outcomes],
@@ -227,3 +280,28 @@ def recovery_by_category(outcomes: list[CaseOutcome]) -> dict[str, dict[str, int
     for bucket in stats.values():
         bucket["recovery_rate"] = round(100 * bucket["recovered"] / bucket["failed_first"])
     return stats
+
+
+def ambiguity_metrics(outcomes: list[CaseOutcome]) -> dict[str, float | int | None]:
+    """Measure both sides of asking: did we ask when we should, and did we avoid
+    asking when we shouldn't.
+
+    Args:
+        outcomes: One outcome per case.
+
+    Returns:
+        ``clarify_cases``: how many cases expected a question.
+        ``clarify_recall``: fraction of those where a question was asked, or None if there are none.
+        ``false_clarification_rate``: fraction of SQL cases where a question was asked wrongly.
+    """
+    clarify = [o for o in outcomes if o.expects == "clarify"]
+    answerable = [o for o in outcomes if o.expects == "sql"]
+
+    def ratio(part: int, whole: int) -> float | None:
+        return round(part / whole, 3) if whole else None
+
+    return {
+        "clarify_cases": len(clarify),
+        "clarify_recall": ratio(sum(o.clarified for o in clarify), len(clarify)),
+        "false_clarification_rate": ratio(sum(o.clarified for o in answerable), len(answerable)),
+    }
