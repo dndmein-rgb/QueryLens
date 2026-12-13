@@ -32,6 +32,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     ask.add_argument("question")
     ask.add_argument("--db", default="sample", help="database id from settings")
 
+    chat = sub.add_parser("chat", help="ask follow-up questions in a session")
+    chat.add_argument("--db", default="sample", help="database id from settings")
+    chat.add_argument("--session", default=None, help="resume a session id (needs Redis)")
+
     evaluate = sub.add_parser("eval", help="run the gold-set evaluation")
     evaluate.add_argument("--gold", type=Path, default=Path("evals/gold/phase1.jsonl"))
 
@@ -41,6 +45,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         settings = load_settings()
         if args.command == "ask":
             return _ask(settings, args.question, args.db)
+        if args.command == "chat":
+            return _chat(settings, args.db, args.session)
         return _eval(settings, args.gold)
     except (LLMError, ValueError) as exc:
         # Configuration problems get a one-line message, not a traceback.
@@ -75,6 +81,25 @@ def _ask(settings: Settings, question: str, db: str) -> int:
     result = answer(graph, question)
     print_answer(result)
     return 0 if result.error is None else 1
+
+
+def _chat(settings: Settings, db: str, session_id: str | None) -> int:
+    """Start an interactive conversation. Imported lazily to keep ``ask`` light.
+
+    Args:
+        settings: Runtime settings.
+        db: A database id from ``settings.databases``.
+        session_id: A session to resume, or None.
+
+    Returns:
+        0 when the user exits, 1 for an unknown database.
+    """
+    from querylens.chat import run_chat
+
+    if db not in settings.databases:
+        print(f"unknown database {db!r}", file=sys.stderr)
+        return 1
+    return run_chat(settings, db, session_id)
 
 
 def _eval(settings: Settings, gold: Path) -> int:

@@ -41,6 +41,7 @@ class GeneratedQuery(BaseModel):
     sql: str = Field(min_length=1)
     explanation: str = Field(min_length=1)
     assumptions: list[str] = Field(default_factory=list)
+    builds_on_previous: bool = False
 
 
 class Clarification(BaseModel):

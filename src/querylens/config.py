@@ -18,7 +18,7 @@ DEFAULT_PROVIDER: Provider = "groq"
 #: Default model per provider. Override with QUERYLENS_MODEL. Check the provider's
 #: model list, since model names change over time.
 DEFAULT_MODELS: dict[Provider, str] = {
-    "groq": "llama-3.3-70b-versatile",
+    "groq": "openai/gpt-oss-120b",
     "gemini": "gemini-2.5-flash",
 }
 
