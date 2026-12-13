@@ -47,7 +47,10 @@ class CaseOutcome:
         latency_ms: End-to-end time for the question.
         tokens: Generation tokens used across all attempts.
         attempts: Number of generation attempts made.
-        first_failure: Category of the first failed attempt, or None.
+        first_failure: Category of the first failed attempt, or None if
+        the first attempt succeeded.
+        expects: What the case expected, ``sql`` or ``clarify``.
+        clarified: True if the pipeline asked a clarifying question.
         asked: True if the model returned a clarifying question.
     """
 
@@ -60,6 +63,8 @@ class CaseOutcome:
     tokens: int
     attempts: int
     first_failure: str | None
+    expects: str = "sql"
+    clarified: bool = False
     asked: bool = False
 
 
@@ -81,13 +86,13 @@ def _run_case(graph: PipelineGraph, settings: Settings, case: GoldCase) -> CaseO
         raise GoldSetError(f"case {case.id}: reference SQL failed: {exc}") from exc
 
     result = answer(graph, case.question, REFERENCE_DATE)
-    asked = result.clarification is not None
+    clarified = result.clarification_question is not None
     first_failure = result.attempt_log[0].error_category if result.attempt_log else None
 
-    if case.expect == "clarify":
-        status = "correct" if asked else "missed_clarify"
-    elif asked:
-        status = "unnecessary_clarify"
+    if case.expects == "clarify":
+        status = "correct" if clarified else "missed_clarification"
+    elif clarified:
+        status = "false_clarification"
     elif result.error is not None:
         status = "error"
     elif results_match(expected.rows, result.rows, ordered=case.ordered):
@@ -105,7 +110,8 @@ def _run_case(graph: PipelineGraph, settings: Settings, case: GoldCase) -> CaseO
         tokens=result.tokens,
         attempts=result.attempts,
         first_failure=first_failure,
-        asked=asked,
+        expects=case.expects,
+        clarified=clarified,
     )
 
 
@@ -208,6 +214,7 @@ def summarize(outcomes: list[CaseOutcome], git_rev: str) -> dict[str, Any]:
         "validation_rejection_rate": round(rejected / total, 3),
         "errors_by_category": dict(errors),
         "recovery_by_category": recovery_by_category(outcomes),
+        "ambiguity": ambiguity_metrics(outcomes),
         "median_latency_ms": statistics.median([o.latency_ms for o in outcomes]),
         "tokens_per_question": round(sum(o.tokens for o in outcomes) / total, 1),
         "cases": [asdict(o) for o in outcomes],
@@ -273,3 +280,28 @@ def recovery_by_category(outcomes: list[CaseOutcome]) -> dict[str, dict[str, int
     for bucket in stats.values():
         bucket["recovery_rate"] = round(100 * bucket["recovered"] / bucket["failed_first"])
     return stats
+
+
+def ambiguity_metrics(outcomes: list[CaseOutcome]) -> dict[str, float | int | None]:
+    """Measure both sides of asking: did we ask when we should, and did we avoid
+    asking when we shouldn't.
+
+    Args:
+        outcomes: One outcome per case.
+
+    Returns:
+        ``clarify_cases``: how many cases expected a question.
+        ``clarify_recall``: fraction of those where a question was asked, or None if there are none.
+        ``false_clarification_rate``: fraction of SQL cases where a question was asked wrongly.
+    """
+    clarify = [o for o in outcomes if o.expects == "clarify"]
+    answerable = [o for o in outcomes if o.expects == "sql"]
+
+    def ratio(part: int, whole: int) -> float | None:
+        return round(part / whole, 3) if whole else None
+
+    return {
+        "clarify_cases": len(clarify),
+        "clarify_recall": ratio(sum(o.clarified for o in clarify), len(clarify)),
+        "false_clarification_rate": ratio(sum(o.clarified for o in answerable), len(answerable)),
+    }

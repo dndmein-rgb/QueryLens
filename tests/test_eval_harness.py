@@ -24,7 +24,12 @@ def _question_from(user_prompt: str) -> str:
 
 
 class ReferenceLLM:
-    """Answers each gold case with its reference SQL, or asks for clarify cases."""
+    """Answers every gold question with its reference SQL, or asks for clarify cases.
+
+    Args:
+        cases: Gold cases, used to look up each question's expectation and reference.
+        overrides: Maps a question to SQL to return instead of the reference.
+    """
 
     def __init__(
         self,
@@ -37,17 +42,23 @@ class ReferenceLLM:
     def complete(self, system: str, user: str) -> LLMResponse:
         question = _question_from(user)
         case = self._cases[question]
-        if case.expect == "clarify" and question not in self._overrides:
+        if question in self._overrides:
+            payload: dict[str, object] = {
+                "kind": "sql",
+                "sql": self._overrides[question],
+                "explanation": "test",
+                "assumptions": [],
+            }
+        elif case.expects == "clarify":
             payload = {
-                "type": "clarification",
+                "kind": "clarify",
                 "question": "Which one do you mean?",
-                "options": ["Option A", "Option B"],
+                "options": ["first", "second"],
             }
         else:
-            sql_text = self._overrides.get(question, case.reference_sql)
             payload = {
-                "type": "sql",
-                "sql": sql_text,
+                "kind": "sql",
+                "sql": case.reference_sql,
                 "explanation": "test",
                 "assumptions": [],
             }

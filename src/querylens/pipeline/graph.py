@@ -1,13 +1,13 @@
 """The LangGraph workflow: load schema, generate, validate, execute, format.
 
-Each node reads from and writes to a shared PipelineState. A failure at any
-step records error and error_category and routes to format, which always runs
-last. There are no loops in Phase 1.
+Phase 2 M6 adds a terminal branch. Generation may return a clarifying question
+instead of SQL. That branch routes straight to format, so validate and execute
+are never reached and an answer can never contain both a question and results.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date
 from time import perf_counter
@@ -18,7 +18,7 @@ from langgraph.graph.state import CompiledStateGraph
 
 from querylens.llm import LLM
 from querylens.pipeline.feedback import correction_message
-from querylens.pipeline.output import Clarification, GenerationError, SqlAnswer, parse_output
+from querylens.pipeline.output import Clarification, GeneratedQuery, GenerationError, parse_reply
 from querylens.pipeline.policy import RetryPolicy
 from querylens.pipeline.prompt import SYSTEM_PROMPT, build_user_prompt
 from querylens.safety.errors import ExecutionError, ValidationError
@@ -33,9 +33,9 @@ class PipelineState(TypedDict, total=False):
 
     question: str
     today: date
+    clarifications: list[str]
     schema_text: str
-    session_answers: dict[str, str]
-    generated: SqlAnswer
+    generated: GeneratedQuery
     clarification: Clarification
     validated: ValidatedQuery
     result: QueryResult
@@ -67,7 +67,8 @@ class AttemptRecord:
 class Answer:
     """The final output of one question, ready for the CLI, API, or evals.
 
-    Exactly one of ``sql`` or ``clarification`` is set on a successful turn.
+    A clarifying answer has ``clarification_question`` set, no SQL, no rows,
+    and no error. The caller should ask the user and call again with the reply.
     """
 
     question: str
@@ -83,7 +84,8 @@ class Answer:
     latency_ms: float
     attempts: int = 1
     attempt_log: tuple[AttemptRecord, ...] = ()
-    clarification: Clarification | None = None
+    clarification_question: str | None = None
+    clarification_options: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -139,11 +141,11 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
                 schema_text,
                 today,
                 correction,
-                state.get("session_answers"),
+                state.get("clarifications", []),
             )
             response = deps.llm.complete(SYSTEM_PROMPT, user)
             tokens = response.input_tokens + response.output_tokens
-            parsed = parse_output(response.text)
+            reply = parse_reply(response.text)
         except GenerationError as exc:
             return _failed_attempt(state, attempt, "generation", str(exc), None, tokens)
         except Exception as exc:
@@ -151,16 +153,25 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
                 state, attempt, "generation", f"LLM generation failed: {exc}", None, tokens
             )
 
-        base = {
+        spent = state.get("tokens", 0) + tokens
+        if isinstance(reply, Clarification):
+            # Not an error: no correction loop, no execution. Routing sends this to format.
+            return {
+                "clarification": reply,
+                "attempts": attempt,
+                "tokens": spent,
+                "error": None,
+                "error_category": None,
+                "failed_sql": None,
+            }
+        return {
+            "generated": reply,
             "attempts": attempt,
-            "tokens": state.get("tokens", 0) + tokens,
+            "tokens": spent,
             "error": None,
             "error_category": None,
             "failed_sql": None,
         }
-        if isinstance(parsed, Clarification):
-            return {**base, "clarification": parsed}
-        return {**base, "generated": parsed}
 
     def validate(state: PipelineState) -> dict[str, Any]:
         generated = state.get("generated")
@@ -198,9 +209,34 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
 
     def format_answer(state: PipelineState) -> dict[str, Any]:
         question = state.get("question", "")
+        attempts = state.get("attempts", 1)
+        attempt_log = tuple(state.get("attempt_log", []))
+        tokens = state.get("tokens", 0)
+
+        clarification = state.get("clarification")
+        if clarification is not None:
+            return {
+                "answer": Answer(
+                    question=question,
+                    sql=None,
+                    explanation="",
+                    assumptions=(),
+                    columns=(),
+                    rows=(),
+                    truncated=False,
+                    error=None,
+                    error_category=None,
+                    tokens=tokens,
+                    latency_ms=0.0,
+                    attempts=attempts,
+                    attempt_log=attempt_log,
+                    clarification_question=clarification.question,
+                    clarification_options=tuple(clarification.options),
+                )
+            }
+
         generated = state.get("generated")
         result = state.get("result")
-        clarification = state.get("clarification")
         final_answer = Answer(
             question=question,
             sql=generated.sql if generated else None,
@@ -211,11 +247,10 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
             truncated=result.truncated if result else False,
             error=state.get("error"),
             error_category=state.get("error_category"),
-            tokens=state.get("tokens", 0),
+            tokens=tokens,
             latency_ms=0.0,
-            attempts=state.get("attempts", 1),
-            attempt_log=tuple(state.get("attempt_log", [])),
-            clarification=clarification,
+            attempts=attempts,
+            attempt_log=attempt_log,
         )
         return {"answer": final_answer}
 
@@ -271,6 +306,18 @@ def _after_load() -> Callable[[PipelineState], str]:
     return route
 
 
+def _after_generate(policy: RetryPolicy) -> Callable[[PipelineState], str]:
+    """A clarification ends the run. Otherwise, follow the normal failure routing."""
+    proceed = _after_step("validate", policy)
+
+    def route(state: PipelineState) -> str:
+        if state.get("clarification") is not None:
+            return "format"
+        return proceed(state)
+
+    return route
+
+
 def _after_step(next_node: str, policy: RetryPolicy) -> Callable[[PipelineState], str]:
     """Continue on success. On failure, retry if the policy allows, otherwise format."""
 
@@ -289,43 +336,22 @@ def _after_step(next_node: str, policy: RetryPolicy) -> Callable[[PipelineState]
     return route
 
 
-def _after_generate(policy: RetryPolicy) -> Callable[[PipelineState], str]:
-    """Route a generation result: clarifications end the turn, SQL goes to validate."""
-
-    def route(state: PipelineState) -> str:
-        if state.get("clarification") is not None:
-            return "format"
-        if state.get("error"):
-            category = state.get("error_category", "")
-            if policy.should_retry(
-                category,
-                attempts=state.get("attempts", 1),
-                tokens=state.get("tokens", 0),
-            ):
-                return "retry"
-            return "format"
-        return "validate"
-
-    return route
-
-
 def answer(
     graph: PipelineGraph,
     question: str,
     today: date | None = None,
-    session_answers: dict[str, str] | None = None,
+    clarifications: Sequence[str] = (),
 ) -> Answer:
     """Answer one question end to end, including any correction attempts.
 
     Args:
         graph: The compiled pipeline.
-        question: The user's question.
-        today: Reference date for relative periods. Defaults to the real date.
-        session_answers: Earlier clarification answers for this session. Passed
-            to the model. The dict is not mutated.
+        question: The natural-language question.
+        today: Reference date. Defaults to the real date.
+        clarifications: The user's earlier answers in this session, passed to the model.
 
     Returns:
-        The `Answer` for this turn.
+        An `Answer`. It may be a result, an error, or a clarifying question.
     """
     if not question.strip():
         raise ValueError("Question cannot be empty")
@@ -334,7 +360,7 @@ def answer(
         {
             "question": question,
             "today": today or date.today(),
-            "session_answers": dict(session_answers or {}),
+            "clarifications": list(clarifications),
         }
     )
     elapsed_ms = (perf_counter() - started) * 1000
