@@ -17,6 +17,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
 from querylens.llm import LLM
+from querylens.pipeline.explain import Explanation, JoinCheck, build_explanation
 from querylens.pipeline.feedback import correction_message
 from querylens.pipeline.output import Clarification, GeneratedQuery, GenerationError, parse_reply
 from querylens.pipeline.policy import RetryPolicy
@@ -27,6 +28,7 @@ from querylens.safety.executor import QueryResult, run_query
 from querylens.safety.policy import Policy
 from querylens.safety.validator import ValidatedQuery
 from querylens.safety.validator import validate as validate_sql
+from querylens.schema.models import Schema
 
 
 class PipelineState(TypedDict, total=False):
@@ -39,8 +41,10 @@ class PipelineState(TypedDict, total=False):
     schema_text: str
     generated: GeneratedQuery
     clarification: Clarification
+    structure: Schema | None
     validated: ValidatedQuery
     result: QueryResult
+    detail: Explanation
     error: str
     error_category: str
     failed_sql: str | None
@@ -88,6 +92,13 @@ class Answer:
     attempt_log: tuple[AttemptRecord, ...] = ()
     clarification_question: str | None = None
     clarification_options: tuple[str, ...] = ()
+    tables: tuple[str, ...] = ()
+    joins: tuple[JoinCheck, ...] = ()
+
+    @property
+    def uncertain_joins(self) -> tuple[JoinCheck, ...]:
+        """Joins the schema does not prove. Empty when every join is declared."""
+        return tuple(j for j in self.joins if j.confidence == "uncertain")
 
 
 @dataclass(frozen=True)
@@ -99,6 +110,7 @@ class PipelineDeps:
     dsn: str
     policy: Policy
     retry: RetryPolicy = field(default_factory=RetryPolicy)
+    load_structure: Callable[[], Schema] | None = None
 
 
 PipelineGraph = CompiledStateGraph[PipelineState, None, PipelineState, PipelineState]
@@ -115,7 +127,19 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
                 "error": f"Failed to load database schema: {exc}",
                 "error_category": "database",
             }
-        return {"schema_text": schema_text, "attempts": 0, "attempt_log": []}
+        structure: Schema | None = None
+        if deps.load_structure is not None:
+            try:
+                structure = deps.load_structure()
+            except Exception:
+                # A structure failure must not fail the question. Joins will be uncertain.
+                structure = None
+        return {
+            "schema_text": schema_text,
+            "structure": structure,
+            "attempts": 0,
+            "attempt_log": [],
+        }
 
     def generate(state: PipelineState) -> dict[str, Any]:
         question = state.get("question")
@@ -206,6 +230,20 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
             )
         return {"result": result, "error": None, "error_category": None}
 
+    def explain(state: PipelineState) -> dict[str, Any]:
+        """Describe the executed query: its tables, assumptions, and join evidence."""
+        validated = state.get("validated")
+        generated = state.get("generated")
+        if validated is None or generated is None:
+            return {}
+        detail = build_explanation(
+            tables=validated.tables,
+            joins=validated.joins,
+            assumptions=generated.assumptions,
+            schema=state.get("structure"),
+        )
+        return {"detail": detail}
+
     def retry(state: PipelineState) -> dict[str, Any]:
         """Pass-through node. Routing decides whether the loop continues."""
         return {}
@@ -240,6 +278,7 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
 
         generated = state.get("generated")
         result = state.get("result")
+        detail = state.get("detail")
         final_answer = Answer(
             question=question,
             sql=generated.sql if generated else None,
@@ -254,6 +293,8 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
             latency_ms=0.0,
             attempts=attempts,
             attempt_log=attempt_log,
+            tables=detail.tables if detail else (),
+            joins=detail.joins if detail else (),
         )
         return {"answer": final_answer}
 
@@ -263,6 +304,7 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
     graph.add_node("generate", generate)
     graph.add_node("validate", validate)
     graph.add_node("execute", execute)
+    graph.add_node("explain", explain)
     graph.add_node("retry", retry)
     graph.add_node("format", format_answer)
 
@@ -272,8 +314,9 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
         "generate", _after_generate(deps.retry), ["validate", "retry", "format"]
     )
     graph.add_conditional_edges(
-        "validate", _after_step("execute", deps.retry), ["execute", "retry", "format"]
+        "execute", _after_step("explain", deps.retry), ["explain", "retry", "format"]
     )
+    graph.add_edge("explain", "format")
     graph.add_conditional_edges("execute", _after_step("format", deps.retry), ["format", "retry"])
     graph.add_edge("retry", "generate")
     graph.add_edge("format", END)

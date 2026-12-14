@@ -12,6 +12,7 @@ from querylens.pipeline.policy import RetryPolicy
 from querylens.safety.policy import Policy
 from querylens.schema.cache import SchemaCache
 from querylens.schema.introspect import introspect
+from querylens.schema.models import Schema
 from querylens.schema.serialize import render_schema
 
 
@@ -62,6 +63,23 @@ def make_schema_loader(
     return load
 
 
+def make_structure_loader(
+    dsn: str,
+    sample_allowlist: Iterable[tuple[str, str]] = (),
+) -> Callable[[], Schema]:
+    """Return a function that introspects the database into a structured `Schema`.
+
+    The join checker needs structure, not text. Each call introspects afresh,
+    so a schema change is visible on the next question.
+    """
+    allowlist = tuple(sample_allowlist)
+
+    def load() -> Schema:
+        return introspect(dsn, sample_allowlist=allowlist)
+
+    return load
+
+
 def make_graph(
     *,
     dsn: str,
@@ -71,6 +89,7 @@ def make_graph(
     schema_loader: Callable[[], str] | None = None,
     cache: SchemaCache | None = None,
     retry: RetryPolicy | None = None,
+    structure_loader: Callable[[], Schema] | None = None,
 ) -> PipelineGraph:
     """Build a ready-to-use pipeline for one database.
 
@@ -79,17 +98,23 @@ def make_graph(
         llm: Any object satisfying the `LLM` protocol.
         policy: Safety limits. Defaults to `Policy()`.
         sample_allowlist: Columns that may be sampled into the prompt.
-        schema_loader: Overrides schema loading. Tests use this to avoid a database.
+        schema_loader: Overrides text schema loading. Tests use this to avoid a database.
         cache: Optional cache for rendered schema text.
         retry: Correction-loop limits. Defaults to `RetryPolicy()`.
+        structure_loader: Overrides structured schema loading for join checks.
+            Defaults to live introspection when no `schema_loader` override is given.
 
     Returns:
         A compiled LangGraph pipeline.
     """
     loader = schema_loader or make_schema_loader(dsn, sample_allowlist, cache)
+    structure = structure_loader
+    if structure is None and schema_loader is None:
+        structure = make_structure_loader(dsn, sample_allowlist)
     deps = PipelineDeps(
         llm=llm,
         load_schema=loader,
+        load_structure=structure,
         dsn=dsn,
         policy=policy or Policy(),
         retry=retry or RetryPolicy(),
