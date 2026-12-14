@@ -77,6 +77,32 @@ OPERATOR_NODES: tuple[type, ...] = tuple(
 
 
 @dataclass(frozen=True)
+class ColumnRef:
+    """A column qualified by the real table it belongs to.
+
+    Attributes:
+        table: Lowercase base table name, never an alias.
+        column: Lowercase column name.
+    """
+
+    table: str
+    column: str
+
+
+@dataclass(frozen=True)
+class JoinCondition:
+    """One equality used to join two tables.
+
+    Both sides are None when the join cannot be reduced to column = column
+    on named tables, for example a comma join, USING, or an unqualified column.
+    The explainer flags these.
+    """
+
+    left: ColumnRef | None
+    right: ColumnRef | None
+
+
+@dataclass(frozen=True)
 class ValidatedQuery:
     """A query that passed every rule.
 
@@ -85,11 +111,13 @@ class ValidatedQuery:
             the model's original text, so what runs is exactly what was checked.
         tables: Table names the query references.
         functions: Function names the query calls.
+        joins: Join conditions read from ON clauses and comma joins.
     """
 
     sql: LiteralString
     tables: frozenset[str]
     functions: frozenset[str]
+    joins: tuple[JoinCondition, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -167,6 +195,62 @@ def _collect_table_refs(
             continue
         for child in _children(value):
             _collect_table_refs(child, scope, out)
+
+
+def _alias_map(tree: Expression) -> dict[str, str]:
+    """Map each alias, or bare table name, to its real table.
+
+    A name that two different tables claim is dropped, so any column qualified
+    with it resolves to nothing rather than to the wrong table.
+    """
+    cte_names = {cte.alias.lower() for cte in tree.find_all(exp.CTE)}
+    mapping: dict[str, str] = {}
+    clashes: set[str] = set()
+    for table in tree.find_all(exp.Table):
+        name = table.name.lower()
+        if name in cte_names and not table.db and not table.catalog:
+            continue
+        key = table.alias_or_name.lower()
+        if key in mapping and mapping[key] != name:
+            clashes.add(key)
+        mapping[key] = name
+    for key in clashes:
+        del mapping[key]
+    return mapping
+
+
+def _resolve_column(column: exp.Column, aliases: dict[str, str]) -> ColumnRef | None:
+    """Turn a qualified column into a ColumnRef, or None if it cannot be attributed."""
+    qualifier = column.table.lower()
+    if not qualifier:
+        return None
+    table = aliases.get(qualifier)
+    if table is None:
+        return None
+    return ColumnRef(table=table, column=column.name.lower())
+
+
+def _extract_joins(tree: Expression) -> tuple[JoinCondition, ...]:
+    """Read every join in the query. Joins with no usable equality become (None, None)."""
+    aliases = _alias_map(tree)
+    joins: list[JoinCondition] = []
+    for join in tree.find_all(exp.Join):
+        on = join.args.get("on")
+        pairs: list[JoinCondition] = []
+        if isinstance(on, Expression):
+            for eq in on.find_all(exp.EQ):
+                if isinstance(eq.left, exp.Column) and isinstance(eq.right, exp.Column):
+                    pairs.append(
+                        JoinCondition(
+                            left=_resolve_column(eq.left, aliases),
+                            right=_resolve_column(eq.right, aliases),
+                        )
+                    )
+        if pairs:
+            joins.extend(pairs)
+        else:
+            joins.append(JoinCondition(left=None, right=None))
+    return tuple(joins)
 
 
 def validate(sql_text: str, policy: Policy | None = None) -> ValidatedQuery:
@@ -295,6 +379,7 @@ def validate(sql_text: str, policy: Policy | None = None) -> ValidatedQuery:
         sql=cast(LiteralString, tree.sql(dialect=DIALECT)),
         tables=frozenset(tables),
         functions=frozenset(functions),
+        joins=_extract_joins(tree),
     )
 
 

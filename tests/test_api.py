@@ -39,3 +39,11 @@ def test_empty_question_is_rejected_by_the_schema():
     client = _client(ScriptedLLM([]))
     response = client.post("/query", json={"question": ""})
     assert response.status_code == 422
+
+
+def test_response_always_carries_table_and_join_fields():
+    reply = '{"sql": "DELETE FROM orders", "explanation": "x", "assumptions": []}'
+    body = _client(ScriptedLLM([reply])).post("/query", json={"question": "x"}).json()
+    assert body["tables"] == []
+    assert body["joins"] == []
+    assert body["uncertain_joins"] == []

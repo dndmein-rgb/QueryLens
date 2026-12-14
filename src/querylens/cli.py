@@ -166,6 +166,11 @@ def print_answer(result: Answer) -> None:
         print(f"Explanation: {result.explanation}")
     for item in result.assumptions:
         print(f"Assumption:  {item}")
+    if result.tables:
+        print(f"Tables:      {', '.join(result.tables)}")
+    for join in result.joins:
+        status = "UNCERTAIN" if join.confidence == "uncertain" else "declared"
+        print(f"Join [{status}]: {join.left} = {join.right} ({join.reason})")
     if result.clarification_question:
         print(f"Clarification needed: {result.clarification_question}")
         for number, option in enumerate(result.clarification_options, start=1):

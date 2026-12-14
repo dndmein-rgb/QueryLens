@@ -20,6 +20,7 @@ from pydantic import BaseModel, Field
 from querylens.app import make_cache, make_graph
 from querylens.config import Settings, load_settings
 from querylens.llm import LLM, build_llm
+from querylens.pipeline.explain import JoinCheck
 from querylens.pipeline.graph import PipelineGraph, answer
 
 
@@ -53,8 +54,29 @@ class QueryResponse(BaseModel):
     error_category: str | None
     clarification: str | None = None
     clarification_options: list[str] = Field(default_factory=list)
+    tables: list[str] = Field(default_factory=list)
+    joins: list[JoinOut] = Field(default_factory=list)
+    uncertain_joins: list[JoinOut] = Field(default_factory=list)
     tokens: int
     latency_ms: float
+
+
+class JoinOut(BaseModel):
+    """One join check, as returned to clients."""
+
+    left: str
+    right: str
+    confidence: str
+    reason: str
+
+
+def _join_out(check: JoinCheck) -> JoinOut:
+    return JoinOut(
+        left=check.left,
+        right=check.right,
+        confidence=check.confidence,
+        reason=check.reason,
+    )
 
 
 def create_app(
@@ -121,6 +143,9 @@ def create_app(
             error_category=result.error_category,
             clarification=result.clarification_question,
             clarification_options=list(result.clarification_options),
+            tables=list(result.tables),
+            joins=[_join_out(j) for j in result.joins],
+            uncertain_joins=[_join_out(j) for j in result.uncertain_joins],
             tokens=result.tokens,
             latency_ms=result.latency_ms,
         )
