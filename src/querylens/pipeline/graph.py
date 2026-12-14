@@ -309,15 +309,32 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
     graph.add_node("format", format_answer)
 
     graph.add_edge(START, "load_schema")
-    graph.add_conditional_edges("load_schema", _after_load(), ["generate", "format"])
+
     graph.add_conditional_edges(
-        "generate", _after_generate(deps.retry), ["validate", "retry", "format"]
+        "load_schema",
+        _after_load(),
+        ["generate", "format"],
     )
+
     graph.add_conditional_edges(
-        "execute", _after_step("explain", deps.retry), ["explain", "retry", "format"]
+        "generate",
+        _after_generate(deps.retry),
+        ["validate", "retry", "format"],
     )
+
+    graph.add_conditional_edges(
+        "validate",
+        _after_step("execute", deps.retry),
+        ["execute", "retry", "format"],
+    )
+
+    graph.add_conditional_edges(
+        "execute",
+        _after_step("explain", deps.retry),
+        ["explain", "retry", "format"],
+    )
+
     graph.add_edge("explain", "format")
-    graph.add_conditional_edges("execute", _after_step("format", deps.retry), ["format", "retry"])
     graph.add_edge("retry", "generate")
     graph.add_edge("format", END)
 
@@ -346,28 +363,28 @@ def _failed_attempt(
 
 
 def _after_load() -> Callable[[PipelineState], str]:
-    def route(state: PipelineState) -> str:
+    def route_after_load(state: PipelineState) -> str:
         return "format" if state.get("error") else "generate"
 
-    return route
+    return route_after_load
 
 
 def _after_generate(policy: RetryPolicy) -> Callable[[PipelineState], str]:
     """A clarification ends the run. Otherwise, follow the normal failure routing."""
     proceed = _after_step("validate", policy)
 
-    def route(state: PipelineState) -> str:
+    def route_after_generate(state: PipelineState) -> str:
         if state.get("clarification") is not None:
             return "format"
         return proceed(state)
 
-    return route
+    return route_after_generate
 
 
 def _after_step(next_node: str, policy: RetryPolicy) -> Callable[[PipelineState], str]:
     """Continue on success. On failure, retry if the policy allows, otherwise format."""
 
-    def route(state: PipelineState) -> str:
+    def route_after_step(state: PipelineState) -> str:
         if not state.get("error"):
             return next_node
         category = state.get("error_category", "")
@@ -379,7 +396,7 @@ def _after_step(next_node: str, policy: RetryPolicy) -> Callable[[PipelineState]
             return "retry"
         return "format"
 
-    return route
+    return route_after_step
 
 
 def answer(
