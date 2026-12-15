@@ -1,11 +1,11 @@
-"""HTTP API: ``POST /query`` answers a question against a registered database.
+"""HTTP API: ``POST /query`` answers a question and keeps a conversation.
 
 Run it with::
 
     uv run uvicorn querylens.api:create_app --factory --reload
 
-Pipelines are built on first use, not at startup. A bad database address then
-fails one request with a clear error, instead of crashing the whole app.
+Pipelines are built on first use. Sessions go through the same ``Conversation``
+class the CLI chat uses, so both entry points behave identically.
 """
 
 from __future__ import annotations
@@ -15,35 +15,53 @@ from collections.abc import Callable
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from querylens.app import make_cache, make_graph
+from querylens.chat import make_session_store
 from querylens.config import Settings, load_settings
 from querylens.llm import LLM, build_llm
+from querylens.pipeline.conversation import Conversation
 from querylens.pipeline.explain import JoinCheck
-from querylens.pipeline.graph import PipelineGraph, answer
+from querylens.pipeline.graph import PipelineGraph
+from querylens.pipeline.session import SessionStore
+
+# Session ids become Redis keys, so only URL-safe characters are accepted.
+SESSION_ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
 
 
 class QueryRequest(BaseModel):
     """Body of ``POST /query``.
 
     Attributes:
-        question: The natural-language question, capped to limit abuse.
+        question: The message. For a pending clarification it is the user's answer.
         database_id: A key from `Settings.databases`.
+        session_id: Omit to start a new conversation. Send the returned id to continue.
     """
 
     question: str = Field(min_length=1, max_length=500)
     database_id: str = Field(default="sample", max_length=64)
-    clarifications: list[str] = Field(default_factory=list, max_length=5)
+    session_id: str | None = Field(default=None, pattern=SESSION_ID_PATTERN)
+
+
+class JoinOut(BaseModel):
+    """One join check, as returned to clients."""
+
+    left: str
+    right: str
+    confidence: str
+    reason: str
 
 
 class QueryResponse(BaseModel):
     """Body returned by ``POST /query``.
 
-    Money values arrive as strings because Pydantic serializes `Decimal` that
-    way. Floats would introduce rounding error in the response.
+    Money values arrive as strings because Pydantic serializes `Decimal` that way.
+    Floats would introduce rounding error in the response.
     """
 
+    session_id: str
     sql: str | None
     explanation: str
     assumptions: list[str]
@@ -59,15 +77,7 @@ class QueryResponse(BaseModel):
     uncertain_joins: list[JoinOut] = Field(default_factory=list)
     tokens: int
     latency_ms: float
-
-
-class JoinOut(BaseModel):
-    """One join check, as returned to clients."""
-
-    left: str
-    right: str
-    confidence: str
-    reason: str
+    attempts: int = 1
 
 
 def _join_out(check: JoinCheck) -> JoinOut:
@@ -92,10 +102,11 @@ def create_app(
         schema_loader: Optional schema override, used in tests.
 
     Returns:
-        A configured FastAPI app. Pipelines are created per database on demand.
+        A configured FastAPI app.
     """
     cfg = settings or load_settings()
     model: LLM = llm or build_llm(cfg.provider, cfg.model)
+    sessions: SessionStore = make_session_store(cfg.redis_url)
 
     graphs: dict[str, PipelineGraph] = {}
     lock = threading.Lock()
@@ -103,7 +114,6 @@ def create_app(
     def graph_for(database_id: str) -> PipelineGraph | None:
         """Return the pipeline for a database, building it on first use."""
         dsn = cfg.databases.get(database_id)
-
         if dsn is None:
             return None
         with lock:
@@ -120,19 +130,32 @@ def create_app(
                 graphs[database_id] = graph
             return graph
 
-    app = FastAPI(title="QueryLens", version="0.1.0")
+    app = FastAPI(title="QueryLens", version="0.2.0")
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(cfg.cors_origins),
+        allow_methods=["GET", "POST"],
+        allow_headers=["Content-Type"],
+    )
 
     @app.post("/query", response_model=QueryResponse)
     def query(req: QueryRequest) -> QueryResponse:
-        """Answer a question. Failures are returned in the body with an error category."""
+        """Answer a message in a session. Failures come back in the body with a category."""
         graph = graph_for(req.database_id)
         if graph is None:
             raise HTTPException(
                 status_code=404,
                 detail=f"unknown database_id {req.database_id!r}",
             )
-        result = answer(graph, req.question, clarifications=req.clarifications)
+        conversation = Conversation(graph, sessions, req.session_id)
+        try:
+            result = conversation.ask(req.question)
+        except ValueError as exc:
+            # Whitespace-only input passes min_length but is rejected by Conversation.
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
         return QueryResponse(
+            session_id=conversation.session_id,
             sql=result.sql,
             explanation=result.explanation,
             assumptions=list(result.assumptions),
@@ -148,6 +171,7 @@ def create_app(
             uncertain_joins=[_join_out(j) for j in result.uncertain_joins],
             tokens=result.tokens,
             latency_ms=result.latency_ms,
+            attempts=result.attempts,
         )
 
     return app
