@@ -55,6 +55,7 @@ class Settings:
     sample_allowlist: tuple[tuple[str, str], ...] = DEFAULT_SAMPLE_ALLOWLIST
     eval_delay_s: float = 0.0
     redis_url: str | None = None
+    cors_origins: tuple[str, ...] = ("http://localhost:3000",)
 
 
 def _parse_provider(raw: str) -> Provider:
@@ -77,6 +78,11 @@ def _parse_provider(raw: str) -> Provider:
     if raw == "gemini":
         return "gemini"
     raise ValueError(f"QUERYLENS_PROVIDER must be 'groq' or 'gemini', got {raw!r}")
+
+
+def _parse_origins(raw: str) -> tuple[str, ...]:
+    """Split a comma-separated list of allowed browser origins."""
+    return tuple(origin.strip() for origin in raw.split(",") if origin.strip())
 
 
 def _parse_delay(raw: str) -> float:
@@ -122,4 +128,7 @@ def load_settings() -> Settings:
         databases={"sample": ro_dsn},
         eval_delay_s=_parse_delay(os.environ.get("QUERYLENS_EVAL_DELAY_S", "0")),
         redis_url=os.environ.get("QUERYLENS_REDIS_URL") or None,
+        cors_origins=_parse_origins(
+            os.environ.get("QUERYLENS_CORS_ORIGINS", "http://localhost:3000")
+        ),
     )
