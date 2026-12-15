@@ -75,6 +75,14 @@ OPERATOR_NODES: tuple[type, ...] = tuple(
     if (cls := getattr(exp, name, None)) is not None
 )
 
+#: Structural nodes that sqlglot represents as functions but Postgres treats as
+#: syntax. `CASE WHEN ... THEN ... ELSE ... END` parses as `If`, and `CASE`
+#: itself is already on the function allowlist. Their operands are still checked
+#: because validation walks every child node.
+STRUCTURAL_NODES: tuple[type, ...] = tuple(
+    cls for name in ("If",) if (cls := getattr(exp, name, None)) is not None
+)
+
 
 @dataclass(frozen=True)
 class ColumnRef:
@@ -354,7 +362,7 @@ def validate(sql_text: str, policy: Policy | None = None) -> ValidatedQuery:
     functions: set[str] = set()
 
     for func in tree.find_all(exp.Func):
-        if isinstance(func, OPERATOR_NODES):
+        if isinstance(func, OPERATOR_NODES + STRUCTURAL_NODES):
             continue
 
         name = _function_name(func)
