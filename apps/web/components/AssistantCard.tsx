@@ -4,6 +4,7 @@ import { AlertCircle } from "lucide-react";
 import type { QueryResponse } from "@/lib/schema";
 import { ExplainPanel } from "./ExplainPanel";
 import { ResultsTable } from "./ResultsTable";
+import { ChartView } from "./ChartView";
 
 export function AssistantCard({ response }: { response: QueryResponse }) {
   const { error, error_category: category, sql } = response;
@@ -49,6 +50,8 @@ export function AssistantCard({ response }: { response: QueryResponse }) {
           {Math.round(response.latency_ms)} ms · {response.tokens} tok
         </span>
       </div>
+
+      {response.chart ? <ChartView chart={response.chart} /> : null}
 
       <ResultsTable
         columns={response.columns}
