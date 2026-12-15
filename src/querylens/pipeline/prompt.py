@@ -105,6 +105,11 @@ Rules:
   "same for premium customers", start from that turn's SQL. Keep its metric definitions
   unchanged and change only what the user asked for. Set "builds_on_previous" to true.
   Otherwise set it to false.
+- When a chart would help, add an optional "chart" object to the sql reply:
+{
+    "type": "bar" | "line" | "pie", "x": "<result column>", "y": ["<result column>"],
+"title": "..."}. Use "line" for time series, "bar" for category comparison, and
+"pie" only for a few parts of a whole. Omit "chart" when no chart fits.
 
 Examples:
 

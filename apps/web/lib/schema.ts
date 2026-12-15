@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { ChartPayloadSchema } from "./chart"
 
 // Decimal and date values arrive as strings, so the cell union covers the wire format.
 export const CellSchema = z.union([
@@ -35,5 +36,7 @@ export const QueryResponseSchema = z.object({
   tokens: z.number(),
   latency_ms: z.number(),
   attempts: z.number(),
+  chart: ChartPayloadSchema.nullable().default(null),
+  chart_skipped: z.string().nullable().default(null),
 });
 export type QueryResponse = z.infer<typeof QueryResponseSchema>;
