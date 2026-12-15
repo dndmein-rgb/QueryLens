@@ -1,0 +1,39 @@
+import { z } from "zod";
+
+// Decimal and date values arrive as strings, so the cell union covers the wire format.
+export const CellSchema = z.union([
+  z.string(),
+  z.number(),
+  z.boolean(),
+  z.null(),
+]);
+export type CellValue = z.infer<typeof CellSchema>;
+
+export const JoinSchema = z.object({
+  left: z.string(),
+  right: z.string(),
+  confidence: z.enum(["declared", "uncertain"]),
+  reason: z.string(),
+});
+export type Join = z.infer<typeof JoinSchema>;
+
+export const QueryResponseSchema = z.object({
+  session_id: z.string(),
+  sql: z.string().nullable(),
+  explanation: z.string(),
+  assumptions: z.array(z.string()),
+  columns: z.array(z.string()),
+  rows: z.array(z.array(CellSchema)),
+  truncated: z.boolean(),
+  error: z.string().nullable(),
+  error_category: z.string().nullable(),
+  clarification: z.string().nullable(),
+  clarification_options: z.array(z.string()),
+  tables: z.array(z.string()),
+  joins: z.array(JoinSchema),
+  uncertain_joins: z.array(JoinSchema),
+  tokens: z.number(),
+  latency_ms: z.number(),
+  attempts: z.number(),
+});
+export type QueryResponse = z.infer<typeof QueryResponseSchema>;

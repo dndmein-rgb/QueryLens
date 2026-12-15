@@ -47,3 +47,23 @@ def test_response_always_carries_table_and_join_fields():
     assert body["tables"] == []
     assert body["joins"] == []
     assert body["uncertain_joins"] == []
+
+
+def test_second_request_continues_the_same_session():
+    reply = '{"sql": "DELETE FROM orders", "explanation": "x", "assumptions": []}'
+    client = _client(ScriptedLLM([reply, reply]))
+    first = client.post("/query", json={"question": "x"}).json()
+    second = client.post("/query", json={"question": "y", "session_id": first["session_id"]}).json()
+    assert second["session_id"] == first["session_id"]
+
+
+def test_session_id_with_unsafe_characters_is_rejected():
+    client = _client(ScriptedLLM([]))
+    response = client.post("/query", json={"question": "x", "session_id": "../etc"})
+    assert response.status_code == 422
+
+
+def test_response_reports_attempt_count():
+    reply = '{"sql": "DELETE FROM orders", "explanation": "x", "assumptions": []}'
+    body = _client(ScriptedLLM([reply])).post("/query", json={"question": "x"}).json()
+    assert body["attempts"] == 1
