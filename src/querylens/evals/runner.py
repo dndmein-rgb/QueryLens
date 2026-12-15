@@ -40,18 +40,20 @@ class CaseOutcome:
     Attributes:
         case_id: The gold case id.
         category: The gold case category.
-        status: ``correct``, ``wrong_result``, ``error``, ``missed_clarify``,
-            or ``unnecessary_clarify``.
+        status: ``correct``, ``wrong_result``, ``error``, ``missed_clarification``,
+            or ``false_clarification``.
         error_category: The pipeline's final error category, or None.
         predicted_sql: The SQL the model produced, or None.
         latency_ms: End-to-end time for the question.
         tokens: Generation tokens used across all attempts.
         attempts: Number of generation attempts made.
         first_failure: Category of the first failed attempt, or None if
-        the first attempt succeeded.
+            the first attempt succeeded.
         expects: What the case expected, ``sql`` or ``clarify``.
         clarified: True if the pipeline asked a clarifying question.
-        asked: True if the model returned a clarifying question.
+        wants_chart: True if the gold case expects a chart.
+        chart_drawn: True if a validated chart payload was returned.
+        chart_skipped: The reason a chart was rejected, or None.
     """
 
     case_id: str
@@ -65,7 +67,9 @@ class CaseOutcome:
     first_failure: str | None
     expects: str = "sql"
     clarified: bool = False
-    asked: bool = False
+    wants_chart: bool = False
+    chart_drawn: bool = False
+    chart_skipped: str | None = None
 
 
 def _run_case(graph: PipelineGraph, settings: Settings, case: GoldCase) -> CaseOutcome:
@@ -112,13 +116,37 @@ def _run_case(graph: PipelineGraph, settings: Settings, case: GoldCase) -> CaseO
         first_failure=first_failure,
         expects=case.expects,
         clarified=clarified,
+        wants_chart=case.wants_chart,
+        chart_drawn=result.chart is not None,
+        chart_skipped=result.chart_skipped,
     )
+
+
+def chart_outcomes(outcomes: list[CaseOutcome]) -> dict[str, int]:
+    """Count chart results. A chart that is neither drawn nor explained is a failure.
+
+    Args:
+        outcomes: One outcome per case.
+
+    Returns:
+        ``drawn``, ``rejected_with_reason``, ``unexplained``, and ``failures``.
+        ``failures`` counts cases that wanted a chart and got neither a drawn
+        chart nor a reason.
+    """
+    counts = {"drawn": 0, "rejected_with_reason": 0, "unexplained": 0, "failures": 0}
+    for o in outcomes:
+        if o.chart_drawn:
+            counts["drawn"] += 1
+        elif o.chart_skipped:
+            counts["rejected_with_reason"] += 1
+        elif o.wants_chart:
+            counts["unexplained"] += 1
+            counts["failures"] += 1
+    return counts
 
 
 def clarification_precision(outcomes: list[CaseOutcome]) -> float | None:
     """Of the questions the model asked about, how many needed asking?
-
-    Low precision means the model asks too often. None if it never asked.
 
     Args:
         outcomes: One outcome per case.
@@ -126,28 +154,26 @@ def clarification_precision(outcomes: list[CaseOutcome]) -> float | None:
     Returns:
         A ratio from 0 to 1, or None if there were no clarifications.
     """
-    asked = [o for o in outcomes if o.asked]
+    asked = [o for o in outcomes if o.clarified]
     if not asked:
         return None
-    needed = sum(o.status == "correct" and o.category == "ambiguity" for o in asked)
+    needed = sum(o.expects == "clarify" for o in asked)
     return round(needed / len(asked), 3)
 
 
 def clarification_recall(outcomes: list[CaseOutcome]) -> float | None:
     """Of the questions that needed asking, how many did the model ask?
 
-    Low recall means the model guesses when it should ask. None if no case needed a question.
-
     Args:
         outcomes: One outcome per case.
 
     Returns:
-        A ratio from 0 to 1, or None if no case expected a clarification.
+        A ratio from 0 to 1, or None if no case needed a question.
     """
-    needed = [o for o in outcomes if o.category == "ambiguity"]
+    needed = [o for o in outcomes if o.expects == "clarify"]
     if not needed:
         return None
-    return round(sum(o.asked for o in needed) / len(needed), 3)
+    return round(sum(o.clarified for o in needed) / len(needed), 3)
 
 
 def run_eval(
@@ -215,6 +241,7 @@ def summarize(outcomes: list[CaseOutcome], git_rev: str) -> dict[str, Any]:
         "errors_by_category": dict(errors),
         "recovery_by_category": recovery_by_category(outcomes),
         "ambiguity": ambiguity_metrics(outcomes),
+        "charts": chart_outcomes(outcomes),
         "median_latency_ms": statistics.median([o.latency_ms for o in outcomes]),
         "tokens_per_question": round(sum(o.tokens for o in outcomes) / total, 1),
         "cases": [asdict(o) for o in outcomes],
@@ -259,9 +286,6 @@ def current_git_rev() -> str:
 def recovery_by_category(outcomes: list[CaseOutcome]) -> dict[str, dict[str, int]]:
     """Count, per first-failure category, how many cases the loop recovered.
 
-    A case counts as recovered when its first attempt failed and its final
-    status is correct. This is the number Milestone 5 needs to show.
-
     Args:
         outcomes: One outcome per case.
 
@@ -290,9 +314,7 @@ def ambiguity_metrics(outcomes: list[CaseOutcome]) -> dict[str, float | int | No
         outcomes: One outcome per case.
 
     Returns:
-        ``clarify_cases``: how many cases expected a question.
-        ``clarify_recall``: fraction of those where a question was asked, or None if there are none.
-        ``false_clarification_rate``: fraction of SQL cases where a question was asked wrongly.
+        ``clarify_cases``, ``clarify_recall``, and ``false_clarification_rate``.
     """
     clarify = [o for o in outcomes if o.expects == "clarify"]
     answerable = [o for o in outcomes if o.expects == "sql"]

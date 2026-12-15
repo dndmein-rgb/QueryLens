@@ -41,7 +41,7 @@ class ChartDecision:
 
 def _is_numeric(value: Any) -> bool:
     if value is None:
-        return True  # NULLs are allowed; they just do not plot
+        return True
     if isinstance(value, bool):
         return False
     if isinstance(value, int | float):
@@ -81,10 +81,6 @@ def _column_values(
     return [row[index] for row in rows]
 
 
-def _has_numeric_column(values: list[Any]) -> bool:
-    return any(v is not None for v in values)
-
-
 def validate_spec(
     spec: BarSpec | LineSpec | PieSpec,
     columns: Sequence[str],
@@ -107,33 +103,29 @@ def validate_spec(
     if len(set(all_columns)) != len(all_columns):
         return ChartDecision.reject("x and y columns must be distinct")
 
-    for name in all_columns:
-        if name not in columns:
-            return ChartDecision.reject(f"column {name!r} is not in the result")
-
     x_values = _column_values(columns, rows, spec.x)
     if x_values is None:
         return ChartDecision.reject(f"column {spec.x!r} is not in the result")
 
-    y_columns = {name: _column_values(columns, rows, name) for name in spec.y}
-    for name, values in y_columns.items():
-        if values is None or not _has_numeric_column(values):
+    y_columns: dict[str, list[Any]] = {}
+    for name in spec.y:
+        values = _column_values(columns, rows, name)
+        if values is None:
+            return ChartDecision.reject(f"column {name!r} is not in the result")
+        if all(v is None for v in values):
             return ChartDecision.reject(f"y column {name!r} has no values")
         if not all(_is_numeric(v) for v in values):
             return ChartDecision.reject(f"y column {name!r} is not numeric")
+        y_columns[name] = values
 
     if isinstance(spec, PieSpec):
-        return _check_pie(spec, y_columns[spec.y[0]] or [], len(rows))
+        return _check_pie(y_columns[spec.y[0]], len(rows))
     if isinstance(spec, BarSpec):
         return _check_bar(x_values)
-    return _check_line(spec, x_values, len(rows))
+    return _check_line(x_values, len(rows))
 
 
-def _check_pie(
-    spec: PieSpec,
-    y_values: list[Any],
-    row_count: int,
-) -> ChartDecision:
+def _check_pie(y_values: list[Any], row_count: int) -> ChartDecision:
     if row_count > MAX_PIE_SLICES:
         return ChartDecision.reject(
             f"a pie chart allows at most {MAX_PIE_SLICES} slices, got {row_count}"
@@ -149,7 +141,7 @@ def _check_bar(x_values: list[Any]) -> ChartDecision:
     return ChartDecision.accept()
 
 
-def _check_line(spec: LineSpec, x_values: list[Any], row_count: int) -> ChartDecision:
+def _check_line(x_values: list[Any], row_count: int) -> ChartDecision:
     if row_count > MAX_LINE_POINTS:
         return ChartDecision.reject(
             f"a line chart allows at most {MAX_LINE_POINTS} points, got {row_count}"

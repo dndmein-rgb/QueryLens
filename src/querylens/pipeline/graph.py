@@ -17,6 +17,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
 from querylens.llm import LLM
+from querylens.pipeline.chart_step import chart_for
 from querylens.pipeline.explain import Explanation, JoinCheck, build_explanation
 from querylens.pipeline.feedback import correction_message
 from querylens.pipeline.output import Clarification, GeneratedQuery, GenerationError, parse_reply
@@ -74,7 +75,9 @@ class Answer:
     """The final output of one question, ready for the CLI, API, or evals.
 
     A clarifying answer has ``clarification_question`` set, no SQL, no rows,
-    and no error. The caller should ask the user and call again with the reply.
+    and no error. A successful answer may carry a validated ``chart`` payload,
+    or a ``chart_skipped`` reason when the model proposed a chart that did not
+    validate. The chart fields are never set on a clarifying answer.
     """
 
     question: str
@@ -94,7 +97,8 @@ class Answer:
     clarification_options: tuple[str, ...] = ()
     tables: tuple[str, ...] = ()
     joins: tuple[JoinCheck, ...] = ()
-    raw_chart: dict[str, object] | None = None
+    chart: dict[str, Any] | None = None
+    chart_skipped: str | None = None
 
     @property
     def uncertain_joins(self) -> tuple[JoinCheck, ...]:
@@ -183,7 +187,6 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
 
         spent = state.get("tokens", 0) + tokens
         if isinstance(reply, Clarification):
-            # Not an error: no correction loop, no execution. Routing sends this to format.
             return {
                 "clarification": reply,
                 "attempts": attempt,
@@ -280,6 +283,16 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
         generated = state.get("generated")
         result = state.get("result")
         detail = state.get("detail")
+
+        chart: dict[str, Any] | None = None
+        chart_skipped: str | None = None
+        if generated is not None and result is not None and state.get("error") is None:
+            chart, chart_skipped = chart_for(
+                generated.chart,
+                list(result.columns),
+                [list(row) for row in result.rows],
+            )
+
         final_answer = Answer(
             question=question,
             sql=generated.sql if generated else None,
@@ -296,6 +309,8 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
             attempt_log=attempt_log,
             tables=detail.tables if detail else (),
             joins=detail.joins if detail else (),
+            chart=chart,
+            chart_skipped=chart_skipped,
         )
         return {"answer": final_answer}
 
@@ -414,6 +429,7 @@ def answer(
         question: The natural-language question.
         today: Reference date. Defaults to the real date.
         clarifications: The user's earlier answers in this session, passed to the model.
+        history: Prior turns in this session, oldest first.
 
     Returns:
         An `Answer`. It may be a result, an error, or a clarifying question.
