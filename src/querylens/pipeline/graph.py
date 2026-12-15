@@ -94,6 +94,7 @@ class Answer:
     clarification_options: tuple[str, ...] = ()
     tables: tuple[str, ...] = ()
     joins: tuple[JoinCheck, ...] = ()
+    raw_chart: dict[str, object] | None = None
 
     @property
     def uncertain_joins(self) -> tuple[JoinCheck, ...]:
