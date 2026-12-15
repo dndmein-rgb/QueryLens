@@ -25,6 +25,7 @@ class GoldCase:
             For ``clarify`` cases it documents the intended meaning and is not compared.
         ordered: True if row order is part of the answer, such as a time series.
         expects: Whether the correct behaviour is an answer or a clarifying question.
+        wants_chart: True if a chart should be drawn or explained for this case.
     """
 
     id: str
@@ -33,6 +34,7 @@ class GoldCase:
     reference_sql: str
     ordered: bool = False
     expects: Expectation = "sql"
+    wants_chart: bool = False
 
 
 def load_gold(path: Path) -> list[GoldCase]:
@@ -50,7 +52,7 @@ def load_gold(path: Path) -> list[GoldCase]:
     """
     cases: list[GoldCase] = []
     seen: set[str] = set()
-    for line_no, line in enumerate(path.read_text().splitlines(), start=1):
+    for line_no, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), start=1):
         if not line.strip():
             continue
         try:
