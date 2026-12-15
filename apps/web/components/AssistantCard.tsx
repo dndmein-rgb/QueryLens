@@ -41,8 +41,8 @@ export function AssistantCard({ response }: { response: QueryResponse }) {
         </p>
         {response.attempts > 1 && (
           <span className="shrink-0 rounded-full border border-emerald-400/30 bg-emerald-400/10 px-2.5 py-1 text-[11px] text-emerald-300">
-            Fixed after {response.attempts - 1} retry
-            {response.attempts > 2 ? "ies" : ""}
+            Fixed after {response.attempts - 1}{" "}
+            {response.attempts - 1 === 1 ? "retry" : "retries"}
           </span>
         )}
         <span className="shrink-0 rounded-full bg-white/5 px-2.5 py-1 font-mono text-[11px] text-muted">

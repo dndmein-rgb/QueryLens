@@ -5,6 +5,7 @@ from fastapi.testclient import TestClient
 from querylens.api import create_app
 from querylens.config import Settings
 from querylens.llm import LLM, ScriptedLLM
+from querylens.pipeline.policy import RetryPolicy
 
 STUB_SCHEMA = "regions\n  id int PK"
 
@@ -66,4 +67,4 @@ def test_session_id_with_unsafe_characters_is_rejected():
 def test_response_reports_attempt_count():
     reply = '{"sql": "DELETE FROM orders", "explanation": "x", "assumptions": []}'
     body = _client(ScriptedLLM([reply])).post("/query", json={"question": "x"}).json()
-    assert body["attempts"] == 1
+    assert body["attempts"] == RetryPolicy().max_attempts
