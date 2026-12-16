@@ -1,4 +1,5 @@
 """HTTP API: ``POST /query`` answers a question and keeps a conversation.
+``POST /export.csv`` streams a validated query as CSV.
 
 Run it with::
 
@@ -45,6 +46,18 @@ class QueryRequest(BaseModel):
     question: str = Field(min_length=1, max_length=500)
     database_id: str = Field(default="sample", max_length=64)
     session_id: str | None = Field(default=None, pattern=SESSION_ID_PATTERN)
+
+
+class ExportRequest(BaseModel):
+    """Body of ``POST /export.csv``.
+
+    Attributes:
+        sql: The SQL to run. It goes through the same validator as /query.
+        database_id: A key from `Settings.databases`.
+    """
+
+    sql: str = Field(min_length=1, max_length=5000)
+    database_id: str = Field(default="sample", max_length=64)
 
 
 class JoinOut(BaseModel):
@@ -132,7 +145,7 @@ def create_app(
                 graphs[database_id] = graph
             return graph
 
-    app = FastAPI(title="QueryLens", version="0.2.0")
+    app = FastAPI(title="QueryLens", version="0.3.0")
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(cfg.cors_origins),
@@ -182,16 +195,21 @@ def create_app(
 
     @app.post("/export.csv")
     def export_csv(req: ExportRequest) -> StreamingResponse:
-        """Stream a validated query as CSV. Rejected SQL returns 422 before any bytes are sent."""
+        """Stream a validated query as CSV.
+
+        Rejected SQL returns 422 before any bytes are sent. The first chunk is
+        pulled eagerly so validation and connection errors surface as HTTP
+        errors, not as a broken stream after headers are out.
+        """
         dsn = cfg.databases.get(req.database_id)
         if dsn is None:
-            raise HTTPException(status_code=404, detail=f"unknown database_id {req.database_id!r}")
-        chunks: Iterator[str] = iter(())
+            raise HTTPException(
+                status_code=404,
+                detail=f"unknown database_id {req.database_id!r}",
+            )
 
+        chunks = stream_csv(dsn, req.sql, cfg.policy)
         try:
-            # Pull the first chunk eagerly so validation errors surface as a 422,
-            # not as a broken stream after headers are sent.
-            chunks = stream_csv(dsn, req.sql, cfg.policy)
             first = next(chunks)
         except ExportRefused as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
