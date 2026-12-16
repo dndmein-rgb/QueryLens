@@ -53,7 +53,7 @@ def test_export_rejects_system_catalogs(ro_dsn: str) -> None:
         list(stream_csv(ro_dsn, "SELECT * FROM pg_authid"))
 
 
-def test_export_surfaces_database_errors_with_type_name(ro_dsn: str) -> None:
+def test_export_names_the_rejected_table(ro_dsn: str) -> None:
     with pytest.raises(ExportRefused) as info:
         list(stream_csv(ro_dsn, "SELECT * FROM no_such_table_xyz"))
-    assert "ExportRefused" not in str(info.value)
+    assert "no_such_table_xyz" in str(info.value)
