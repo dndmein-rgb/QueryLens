@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import csv
 import io
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 
 from querylens.safety.errors import ExecutionError, ValidationError
 from querylens.safety.executor import connect_readonly
@@ -19,11 +19,22 @@ class ExportRefused(Exception):
     """The query could not be exported. Carries a user-safe message."""
 
 
+def _csv_line(values: Sequence[object]) -> str:
+    """Render one row as a single CSV line, with Unix line endings."""
+    buffer = io.StringIO()
+    csv.writer(buffer, lineterminator="\n").writerow(values)
+    return buffer.getvalue()
+
+
 def stream_csv(dsn: str, sql_text: str, policy: Policy | None = None) -> Iterator[str]:
-    """Yield the result as CSV text, one chunk per row.
+    """Yield the result as CSV text, one chunk per line.
 
     Validation happens before the first byte is produced, so a rejected query
-    yields nothing and raises instead of sending a partial file.
+    raises instead of sending a partial file.
+
+    The query is wrapped with a limit of ``row_limit + 1``. Reading that many
+    rows tells us exactly whether the result was truncated, without a second
+    cursor read.
 
     Args:
         dsn: Read-only connection string.
@@ -47,23 +58,15 @@ def stream_csv(dsn: str, sql_text: str, policy: Policy | None = None) -> Iterato
         with connect_readonly(dsn, policy) as conn, conn.cursor() as cur:
             cur.execute(wrapped)  # type: ignore[arg-type]
             header = [col.name for col in cur.description or ()]
-            buffer = io.StringIO()
-            writer = csv.writer(buffer)
-            writer.writerow(header)
-            yield buffer.getvalue()
+            yield _csv_line(header)
 
-            written = 0
-            for row in cur:
-                if written >= policy.row_limit:
-                    break
-                buffer = io.StringIO()
-                csv.writer(buffer).writerow(row)
-                yield buffer.getvalue()
-                written += 1
+            fetched = cur.fetchall()
+            for row in fetched[: policy.row_limit]:
+                yield _csv_line(row)
 
-            if cur.fetchone() is not None:
+            if len(fetched) > policy.row_limit:
                 yield TRUNCATION_MARKER + "\n"
     except ExecutionError as exc:
         raise ExportRefused(exc.message) from exc
     except Exception as exc:
-        raise ExportRefused(f"export failed: {exc}") from exc
+        raise ExportRefused(f"export failed ({type(exc).__name__}): {exc}") from exc
