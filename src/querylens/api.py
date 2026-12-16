@@ -11,16 +11,18 @@ class the CLI chat uses, so both entry points behave identically.
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from typing import Any
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from querylens.app import make_cache, make_graph
 from querylens.chat import make_session_store
 from querylens.config import Settings, load_settings
+from querylens.export import ExportRefused, stream_csv
 from querylens.llm import LLM, build_llm
 from querylens.pipeline.conversation import Conversation
 from querylens.pipeline.explain import JoinCheck
@@ -172,6 +174,39 @@ def create_app(
             tokens=result.tokens,
             latency_ms=result.latency_ms,
             attempts=result.attempts,
+        )
+
+    class ExportRequest(BaseModel):
+        sql: str = Field(min_length=1, max_length=5000)
+        database_id: str = Field(default="sample", max_length=64)
+
+    @app.post("/export.csv")
+    def export_csv(req: ExportRequest) -> StreamingResponse:
+        """Stream a validated query as CSV. Rejected SQL returns 422 before any bytes are sent."""
+        dsn = cfg.databases.get(req.database_id)
+        if dsn is None:
+            raise HTTPException(status_code=404, detail=f"unknown database_id {req.database_id!r}")
+        chunks: Iterator[str] = iter(())
+
+        try:
+            # Pull the first chunk eagerly so validation errors surface as a 422,
+            # not as a broken stream after headers are sent.
+            chunks = stream_csv(dsn, req.sql, cfg.policy)
+            first = next(chunks)
+        except ExportRefused as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except StopIteration:
+            first = ""
+
+        def body() -> Iterator[str]:
+            if first:
+                yield first
+            yield from chunks
+
+        return StreamingResponse(
+            body(),
+            media_type="text/csv",
+            headers={"Content-Disposition": 'attachment; filename="export.csv"'},
         )
 
     return app
