@@ -189,10 +189,6 @@ def create_app(
             attempts=result.attempts,
         )
 
-    class ExportRequest(BaseModel):
-        sql: str = Field(min_length=1, max_length=5000)
-        database_id: str = Field(default="sample", max_length=64)
-
     @app.post("/export.csv")
     def export_csv(req: ExportRequest) -> StreamingResponse:
         """Stream a validated query as CSV.
