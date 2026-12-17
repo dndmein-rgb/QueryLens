@@ -18,14 +18,16 @@ def _client() -> TestClient:
 
 
 def test_comparison_question_is_answered_by_analysis(monkeypatch) -> None:
-    def fake_run(intent, dsn, cfg, llm, today):
+    def fake_run(intent, dsn, cfg, llm, today, schema=None):
         return AnalysisReport(
             kind="compare",
             summary="Summary text.",
-            grounded=True,
+            summary_source="model",
             columns=("segment", "change"),
             rows=(("North", -4000),),
             sql="SELECT 1",
+            tables=("orders",),
+            joins=(),
             assumptions=("An assumption.",),
             totals={"current_total": 1000},
         )
