@@ -3,6 +3,9 @@
 A follow-up is consistent when its SQL still uses the metric's tables and
 aggregate. Filters and groupings may change, because follow-ups are meant to
 add them. Swapping the metric table or aggregate is a consistency failure.
+
+A clarify turn is scored twice: the question must trigger a clarification, and
+the scripted answer must lead to SQL on the next turn.
 """
 
 from __future__ import annotations
@@ -132,10 +135,7 @@ def run_conversation(settings: Settings, llm: LLM, case: ConversationCase) -> Co
 
     for turn in case.turns:
         result = conversation.ask(turn.question)
-        if result.clarification_question is not None:
-            actual = "clarify"
-        else:
-            actual = "sql"
+        actual = "clarify" if result.clarification_question is not None else "sql"
 
         consistent: bool | None = None
         if actual == "sql" and result.sql and turn.metric_tables:
@@ -152,12 +152,21 @@ def run_conversation(settings: Settings, llm: LLM, case: ConversationCase) -> Co
             )
         )
 
-        # Answer the clarification so the conversation can continue.
+        # Answer the clarification, then score the follow-up as its own SQL turn.
         if actual == "clarify":
-            follow = conversation.ask(turn.pick or "1")
-            if follow.clarification_question is None and follow.sql:
-                # Recorded as the clarified turn's SQL, not a new turn.
-                pass
+            reply = turn.pick or "1"
+            follow = conversation.ask(reply)
+            follow_actual = "clarify" if follow.clarification_question is not None else "sql"
+            outcome.turns.append(
+                TurnOutcome(
+                    question=reply,
+                    expects="sql",
+                    actual=follow_actual,
+                    sql=follow.sql,
+                    consistent=None,
+                    error_category=follow.error_category,
+                )
+            )
     return outcome
 
 

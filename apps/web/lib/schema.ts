@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { ChartPayloadSchema } from "./chart"
+import { ChartPayloadSchema } from "./chart";
 
 // Decimal and date values arrive as strings, so the cell union covers the wire format.
 export const CellSchema = z.union([
@@ -17,6 +17,21 @@ export const JoinSchema = z.object({
   reason: z.string(),
 });
 export type Join = z.infer<typeof JoinSchema>;
+
+export const AnalysisSchema = z.object({
+  kind: z.enum(["compare", "anomaly"]),
+  grounded: z.boolean(),
+  summary_source: z.enum([
+    "model",
+    "deterministic",
+    "fallback_unverified",
+    "fallback_provider",
+    "fallback_empty",
+  ]),
+  totals: z.record(z.string(), CellSchema).nullable(),
+  anomalies: z.array(z.record(z.string(), CellSchema)),
+});
+export type Analysis = z.infer<typeof AnalysisSchema>;
 
 export const QueryResponseSchema = z.object({
   session_id: z.string(),
@@ -38,5 +53,6 @@ export const QueryResponseSchema = z.object({
   attempts: z.number(),
   chart: ChartPayloadSchema.nullable().default(null),
   chart_skipped: z.string().nullable().default(null),
+  analysis: AnalysisSchema.nullable().default(null),
 });
 export type QueryResponse = z.infer<typeof QueryResponseSchema>;

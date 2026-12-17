@@ -18,6 +18,13 @@ export type AskInput = {
   databaseId?: string;
 };
 
+async function errorDetail(res: Response): Promise<string> {
+  const body: unknown = await res.json().catch(() => null);
+  return typeof body === "object" && body !== null && "detail" in body
+    ? String(body.detail)
+    : res.statusText;
+}
+
 /**
  * Send one message to the API and return a validated response.
  *
@@ -44,12 +51,7 @@ export async function ask(input: AskInput, signal?: AbortSignal): Promise<QueryR
   }
 
   if (!res.ok) {
-    const body: unknown = await res.json().catch(() => null);
-    const detail =
-      typeof body === "object" && body !== null && "detail" in body
-        ? String(body.detail)
-        : res.statusText;
-    throw new ApiError(res.status, detail);
+    throw new ApiError(res.status, await errorDetail(res));
   }
 
   const parsed = QueryResponseSchema.safeParse(await res.json());
@@ -58,4 +60,26 @@ export async function ask(input: AskInput, signal?: AbortSignal): Promise<QueryR
     throw new ApiError(502, "The API response did not match the expected contract.");
   }
   return parsed.data;
+}
+
+/**
+ * Download the result of a validated SQL query as CSV.
+ * The server applies the same validator and row limit as /query.
+ */
+export async function exportCsv(sql: string, databaseId = "sample"): Promise<Blob> {
+  let res: Response;
+  try {
+    res = await fetch(`${API_URL}/export.csv`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ sql, database_id: databaseId }),
+    });
+  } catch {
+    throw new ApiError(0, "Cannot reach the QueryLens API. Is it running?");
+  }
+
+  if (!res.ok) {
+    throw new ApiError(res.status, await errorDetail(res));
+  }
+  return res.blob();
 }

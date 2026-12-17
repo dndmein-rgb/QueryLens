@@ -6,7 +6,7 @@ rejected at parse time, before any data is checked.
 
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 from pydantic import ValidationError as PydanticValidationError
@@ -63,9 +63,12 @@ class PieSpec(_Spec):
     y: list[str] = Field(min_length=1, max_length=1)
 
 
-ChartSpec = Annotated[BarSpec | LineSpec | PieSpec, Field(discriminator="chart_type")]
+#: Any valid chart spec. The `type` field selects the shape, and each model forbids extra fields.
+ChartSpec = BarSpec | LineSpec | PieSpec
 
-_ADAPTER_BASE = BarSpec  # anchor for type narrowing below
+
+class ChartSpecError(Exception):
+    """The spec does not match any allowed shape."""
 
 
 def parse_spec(payload: object) -> BarSpec | LineSpec | PieSpec:
@@ -95,7 +98,3 @@ def parse_spec(payload: object) -> BarSpec | LineSpec | PieSpec:
             f"chart spec failed schema validation: {exc.errors()[0]['msg']}"
         ) from exc
     raise ChartSpecError(f"unknown chart type {kind!r}")
-
-
-class ChartSpecError(Exception):
-    """The spec does not match any allowed shape."""

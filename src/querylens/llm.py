@@ -151,17 +151,23 @@ def _require_env(name: str) -> str:
     return value
 
 
-def build_llm(provider: Provider, model: str, max_tokens: int = 1024) -> LangChainLLM:
+def build_llm(
+    provider: Provider,
+    model: str,
+    max_tokens: int = 1024,
+    json_mode: bool = True,
+) -> LangChainLLM:
     """Create the configured chat model and wrap it for the pipeline.
 
-    JSON output is requested at the provider level, so the reply is a JSON
-    object. The pipeline's parser still checks the field names, because JSON
-    mode guarantees syntax, not content.
+    JSON output is requested at the provider level only when ``json_mode`` is
+    true. Use ``json_mode=False`` for prose replies, such as analysis summaries.
+    Providers reject JSON mode unless the prompt itself mentions JSON.
 
     Args:
         provider: ``"groq"`` or ``"gemini"``.
         model: The provider's model identifier.
         max_tokens: Upper bound on reply length.
+        json_mode: Whether to request a JSON object as the reply format.
 
     Returns:
         A `LangChainLLM` wrapping the chat model.
@@ -174,13 +180,16 @@ def build_llm(provider: Provider, model: str, max_tokens: int = 1024) -> LangCha
 
     chat: BaseChatModel
     if provider == "groq":
+        model_kwargs: dict[str, object] = (
+            {"response_format": {"type": "json_object"}} if json_mode else {}
+        )
         chat = ChatGroq(
             model=model,
             api_key=api_key,
             temperature=0.0,
             max_tokens=max_tokens,
             max_retries=MAX_RETRIES,
-            model_kwargs={"response_format": {"type": "json_object"}},
+            model_kwargs=model_kwargs,
         )
     else:
         chat = ChatGoogleGenerativeAI(
@@ -189,7 +198,7 @@ def build_llm(provider: Provider, model: str, max_tokens: int = 1024) -> LangCha
             temperature=0.0,
             max_tokens=max_tokens,
             max_retries=MAX_RETRIES,
-            response_mime_type="application/json",
+            response_mime_type="application/json" if json_mode else "text/plain",
         )
     return LangChainLLM(chat)
 
