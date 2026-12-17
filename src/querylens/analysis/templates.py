@@ -1,7 +1,7 @@
-"""Fixed SQL shapes for period totals and per-dimension breakdowns.
+"""Fixed SQL shapes for period totals, per-dimension breakdowns, and monthly series.
 
 Templates are the only place analysis SQL is written. The LLM never writes
-these queries, and it never supplies raw identifiers. It names a dimension from
+these queries and never supplies raw identifiers. It names a dimension from
 the allowlist below, and the template maps that name to a fixed column.
 
 Every template returns SQL text. That text still goes through the validator and
@@ -99,6 +99,34 @@ def build_breakdown_sql(dimension: str, current: Period, previous: Period) -> st
     )
 
 
+def build_monthly_revenue_sql(before: dt.date) -> str:
+    """Revenue per calendar month for every full month before ``before``'s month.
+
+    The partial current month is excluded, so an unfinished month cannot look
+    like a dip. Month labels come back as dates and are formatted in Python,
+    because TO_CHAR is not on the function allowlist.
+
+    Args:
+        before: The reference date. Its month, and anything after, is excluded.
+
+    Returns:
+        A SQL statement returning ``month`` (a timestamp) and ``revenue``.
+    """
+    cutoff = before.replace(day=1)
+    return (
+        "SELECT DATE_TRUNC('month', o.order_date) AS month, "
+        "COALESCE(SUM(p.amount), 0) AS revenue "
+        f"{REVENUE_FROM} "
+        f"WHERE o.order_date < '{cutoff.isoformat()}' "
+        "GROUP BY 1 ORDER BY 1"
+    )
+
+
 def iso_range(start: dt.date, end: dt.date) -> str:
     """Helper for tests and docs: a readable half-open range."""
     return f"[{start.isoformat()}, {end.isoformat()})"
+
+
+def build_last_order_sql() -> str:
+    """The most recent order timestamp. Used to anchor analysis to the data, not the clock."""
+    return "SELECT MAX(order_date) AS last_order FROM orders"

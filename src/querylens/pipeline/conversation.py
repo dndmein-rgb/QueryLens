@@ -54,6 +54,11 @@ class Conversation:
     def session_id(self) -> str:
         return self._session.session_id
 
+    @property
+    def pending(self) -> PendingClarification | None:
+        """The clarification waiting for a reply, or None."""
+        return self._session.pending
+
     def ask(self, text: str) -> Answer:
         """Handle one user message: a new question, or a reply to a pending clarification.
 
@@ -87,6 +92,29 @@ class Conversation:
         self._record(question, result)
         self._store.save(self._session)
         return result
+
+    def record_turn(
+        self,
+        question: str,
+        sql: str,
+        explanation: str,
+        columns: tuple[str, ...],
+        row_count: int,
+    ) -> None:
+        """Record an answer produced outside the SQL pipeline, such as an analysis.
+
+        This lets a follow-up like "break that down by channel" start from the
+        analysis's SQL, the same way it would after an ordinary answer.
+        """
+        turn = Turn(
+            question=question,
+            sql=sql,
+            explanation=explanation,
+            columns=columns,
+            row_count=row_count,
+        )
+        self._session.turns = [*self._session.turns, turn][-MAX_TURNS:]
+        self._store.save(self._session)
 
     def _record_clarification(self, pending: PendingClarification, reply: str) -> None:
         """Store the user's choice and clear the pending question."""
