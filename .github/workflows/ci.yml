@@ -80,3 +80,23 @@ jobs:
     env:
       QUERYLENS_SAMPLE_DSN: postgresql://querylens:querylens@localhost:5433/sample_business
       QUERYLENS_RO_DSN: postgresql://querylens_ro:querylens_ro@localhost:5433/sample_business
+      QUERYLENS_PROVIDER: groq
+      QUERYLENS_EVAL_DELAY_S: "4"
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Install dependencies
+        run: uv sync
+      - name: Reset and apply schema, then seed
+        env:
+          PGPASSWORD: querylens
+        run: |
+          psql -v ON_ERROR_STOP=1 -h localhost -p 5433 -U querylens -d sample_business \
+            -c "DROP SCHEMA public CASCADE; CREATE SCHEMA public; GRANT ALL ON SCHEMA public TO querylens;"
+          for f in infra/docker/init/0*.sql; do
+            psql -v ON_ERROR_STOP=1 -h localhost -p 5433 -U querylens -d sample_business -f "$f"
+          done
+          uv run python -m querylens.seed.generate --dsn "$QUERYLENS_SAMPLE_DSN"
+      - name: Accuracy gate
+        run: uv run querylens eval --gate
