@@ -5,6 +5,7 @@ is suspect.
 """
 
 import json
+from collections.abc import Mapping
 from pathlib import Path
 
 from querylens.config import Settings
@@ -39,7 +40,12 @@ class ReferenceLLM:
         self._cases = {case.question: case for case in cases}
         self._overrides = overrides or {}
 
-    def complete(self, system: str, user: str) -> LLMResponse:
+    def complete(
+        self,
+        system: str,
+        user: str,
+        metadata: Mapping[str, str | int] | None = None,
+    ) -> LLMResponse:
         question = _question_from(user)
         case = self._cases[question]
         if question in self._overrides:

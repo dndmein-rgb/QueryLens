@@ -7,7 +7,7 @@ def test_introspect_finds_all_tables(db_dsn):
     schema = introspect(db_dsn)
     names = {t.name for t in schema.tables}
     # Auth tables live in the same sample database in local/dev setups.
-    assert names - {"users", "refresh_tokens"} == {
+    assert names - {"users", "refresh_tokens", "registered_databases"} == {
         "regions",
         "categories",
         "suppliers",

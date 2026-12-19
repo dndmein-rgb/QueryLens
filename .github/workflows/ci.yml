@@ -29,8 +29,18 @@ jobs:
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - name: Apply schema
-        run: PGPASSWORD=querylens psql -h localhost -p 5433 -U querylens -d sample_business -f infra/docker/init/01_schema.sql
-      - name: Apply read-only role
-        run: PGPASSWORD=querylens psql -h localhost -p 5433 -U querylens -d sample_business -f infra/docker/init/02_readonly_role.sql
+        env:
+          PGPASSWORD: querylens
+        run: |
+          for f in infra/docker/init/01_schema.sql \
+                    infra/docker/init/02_readonly_role.sql \
+                    infra/docker/init/03_auth.sql \
+                    infra/docker/init/04_databases.sql; do
+            psql -v ON_ERROR_STOP=1 -h localhost -p 5433 -U querylens -d sample_business -f "$f"
+          done
       - run: uv run pyright
-      - run: uv run pytest
+      - name: Test
+        env:
+          QUERYLENS_AUTH_DSN: postgresql://querylens:querylens@localhost:5433/sample_business
+          QUERYLENS_REQUIRE_DB_TESTS: "1"
+        run: uv run pytest

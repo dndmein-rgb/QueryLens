@@ -150,10 +150,15 @@ def test_cte_references_do_not_count_as_tables() -> None:
 
 
 def test_policy_changes_the_outcome() -> None:
-    """Removing a table from the policy must reject a query that was accepted."""
-    strict = Policy(allowed_tables=frozenset({"regions"}))
+    """Adding a table to the denylist must reject a query that was accepted."""
+    strict = Policy(denied_tables=frozenset({"orders"}))
     with pytest.raises(ValidationError):
         validate("SELECT COUNT(*) FROM orders", strict)
+
+
+def test_unlisted_table_is_allowed_by_default() -> None:
+    """With a denylist, any table not denied is readable."""
+    assert validate("SELECT COUNT(*) FROM regions").tables == {"regions"}
 
 
 @pytest.mark.parametrize(

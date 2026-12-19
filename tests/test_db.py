@@ -3,7 +3,7 @@ from psycopg import sql
 
 from querylens.seed.generate import load
 
-EXPECTED_FOREIGN_KEYS = 11
+EXPECTED_FOREIGN_KEYS = 12
 
 
 def _count(conn: psycopg.Connection, query: sql.Composed | sql.SQL) -> int:

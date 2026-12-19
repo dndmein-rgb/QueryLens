@@ -12,14 +12,13 @@ export type Message = UserMessage | AssistantMessage | SystemMessage;
 export type ChatStatus = "idle" | "loading" | "error";
 export type ChatMode = "question" | "clarification";
 
-export function useChat() {
+export function useChat(databaseId: string = "sample") {
   const [messages, setMessages] = useState<Message[]>([]);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [status, setStatus] = useState<ChatStatus>("idle");
   const [mode, setMode] = useState<ChatMode>("question");
   const controller = useRef<AbortController | null>(null);
 
-  // Cancel any in-flight request when the page unmounts.
   useEffect(() => () => controller.current?.abort(), []);
 
   const send = useCallback(
@@ -34,22 +33,19 @@ export function useChat() {
       setStatus("loading");
 
       try {
-        const response = await ask({ question: trimmed, sessionId }, ac.signal);
+        const response = await ask({ question: trimmed, sessionId, databaseId }, ac.signal);
         setSessionId(response.session_id);
         setMode(response.clarification ? "clarification" : "question");
-        setMessages((m) => [
-          ...m,
-          { id: crypto.randomUUID(), role: "assistant", response },
-        ]);
+        setMessages((m) => [...m, { id: crypto.randomUUID(), role: "assistant", response }]);
         setStatus("idle");
       } catch (err) {
         if (ac.signal.aborted) return;
-        const text = err instanceof ApiError ? err.message : "Something went wrong.";
-        setMessages((m) => [...m, { id: crypto.randomUUID(), role: "system", text }]);
+        const message = err instanceof ApiError ? err.message : "Something went wrong.";
+        setMessages((m) => [...m, { id: crypto.randomUUID(), role: "system", text: message }]);
         setStatus("error");
       }
     },
-    [sessionId, status],
+    [sessionId, status, databaseId],
   );
 
   const reset = useCallback(() => {

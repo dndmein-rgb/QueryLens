@@ -100,6 +100,8 @@ Rules:
   such defaults in "assumptions" instead.
 - A clarify reply asks exactly one question, with two to four short options. A clarify
   reply never contains sql.
+- This is PostgreSQL. Use string_agg(expr, ', ') instead of GROUP_CONCAT or group_concat.
+Use ILIKE for case-insensitive matching. Do not use backticks; quote identifiers with double quotes.
 - If the user has already answered clarifications below, follow those answers and do not ask again.
 - If the question refers to an earlier turn, such as "break that down by month" or
   "same for premium customers", start from that turn's SQL. Keep its metric definitions

@@ -17,6 +17,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
 from querylens.llm import LLM
+from querylens.observability import PROMPT_VERSION, tracer
 from querylens.pipeline.chart_step import chart_for
 from querylens.pipeline.explain import Explanation, JoinCheck, build_explanation
 from querylens.pipeline.feedback import correction_message
@@ -116,6 +117,7 @@ class PipelineDeps:
     policy: Policy
     retry: RetryPolicy = field(default_factory=RetryPolicy)
     load_structure: Callable[[], Schema] | None = None
+    registry: Any | None = None
 
 
 PipelineGraph = CompiledStateGraph[PipelineState, None, PipelineState, PipelineState]
@@ -175,7 +177,17 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
                 state.get("clarifications", []),
                 state.get("history", []),
             )
-            response = deps.llm.complete(SYSTEM_PROMPT, user)
+            with tracer().start_as_current_span("pipeline.generate") as span:
+                span.set_attribute("attempt", attempt)
+                response = deps.llm.complete(
+                    SYSTEM_PROMPT,
+                    user,
+                    metadata={
+                        "prompt_version": PROMPT_VERSION,
+                        "attempt": attempt,
+                        "stage": "generate",
+                    },
+                )
             tokens = response.input_tokens + response.output_tokens
             reply = parse_reply(response.text)
         except GenerationError as exc:
@@ -208,12 +220,14 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
         generated = state.get("generated")
         if generated is None:
             return {"error": "Generated query is missing", "error_category": "validation"}
-        try:
-            validated = validate_sql(generated.sql, deps.policy)
-        except ValidationError as exc:
-            return _failed_attempt(
-                state, state.get("attempts", 1), "validation", exc.message, generated.sql, 0
-            )
+        with tracer().start_as_current_span("pipeline.validate") as span:
+            try:
+                validated = validate_sql(generated.sql, deps.policy)
+            except ValidationError as exc:
+                span.set_attribute("validation.rule", exc.rule.value)
+                return _failed_attempt(
+                    state, state.get("attempts", 1), "validation", exc.message, generated.sql, 0
+                )
         return {"validated": validated, "error": None, "error_category": None}
 
     def execute(state: PipelineState) -> dict[str, Any]:
@@ -221,17 +235,19 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
         generated = state.get("generated")
         if validated is None:
             return {"error": "Validated query is missing", "error_category": "database"}
-        try:
-            result = run_query(deps.dsn, validated, deps.policy)
-        except ExecutionError as exc:
-            return _failed_attempt(
-                state,
-                state.get("attempts", 1),
-                exc.category,
-                exc.message,
-                generated.sql if generated else None,
-                0,
-            )
+        with tracer().start_as_current_span("pipeline.execute") as span:
+            try:
+                result = run_query(deps.dsn, validated, deps.policy, registry=deps.registry)
+            except ExecutionError as exc:
+                span.set_attribute("error.category", exc.category)
+                return _failed_attempt(
+                    state,
+                    state.get("attempts", 1),
+                    exc.category,
+                    exc.message,
+                    generated.sql if generated else None,
+                    0,
+                )
         return {"result": result, "error": None, "error_category": None}
 
     def explain(state: PipelineState) -> dict[str, Any]:

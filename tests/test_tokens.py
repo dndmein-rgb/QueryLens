@@ -59,7 +59,7 @@ def test_wrong_secret_is_rejected() -> None:
 def test_token_signed_with_another_algorithm_is_rejected() -> None:
     other = jwt.encode(
         {"sub": str(USER), "exp": 9999999999, "iat": 0, "jti": "j", "typ": "access"},
-        SECRET,
+        "x" * 64,
         algorithm="HS512",
     )
     assert ALGORITHM == "HS256"

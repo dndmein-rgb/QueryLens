@@ -1,15 +1,47 @@
 "use client";
 
+import { useEffect, useState } from "react";
 import { motion } from "motion/react";
-import { RotateCcw, Sparkles } from "lucide-react";
+import { LogOut, RotateCcw, Sparkles } from "lucide-react";
 import { Aurora } from "@/components/Aurora";
+import { AuthScreen } from "@/components/AuthScreen";
 import { ChatView } from "@/components/ChatView";
 import { Composer } from "@/components/Composer";
+import { DatabasePicker } from "@/components/DatabasePicker";
 import { StatStrip } from "@/components/StatStrip";
+import { AuthProvider, useAuth } from "@/lib/auth";
+import { configureApiAuth } from "@/lib/api";
 import { useChat } from "@/lib/useChat";
 
-export default function Page() {
-  const chat = useChat();
+function AppShell() {
+  const { user, ready, logout, accessToken, refreshAccess } = useAuth();
+  const [databaseId, setDatabaseId] = useState("sample");
+  const chat = useChat(databaseId);
+
+  useEffect(() => {
+    configureApiAuth(
+      () => accessToken,
+      () => refreshAccess(),
+    );
+  }, [accessToken, refreshAccess]);
+
+  if (!ready) {
+    return (
+      <div className="relative grid min-h-dvh place-items-center">
+        <Aurora />
+        <p className="text-sm text-muted">Loading…</p>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <div className="relative min-h-dvh">
+        <Aurora />
+        <AuthScreen />
+      </div>
+    );
+  }
 
   return (
     <div className="relative min-h-dvh">
@@ -25,14 +57,12 @@ export default function Page() {
             </motion.div>
             <div>
               <h1 className="shimmer-text text-lg font-semibold tracking-tight">QueryLens</h1>
-              <p className="text-xs text-muted">Ask your data in plain English</p>
+              <p className="text-xs text-muted">{user.email}</p>
             </div>
           </div>
 
           <div className="flex items-center gap-2">
-            <span className="rounded-full border border-cyan-400/30 bg-cyan-400/10 px-3 py-1 text-xs text-cyan-200">
-              Sample DB
-            </span>
+            <DatabasePicker value={databaseId} onChange={setDatabaseId} />
             <button
               type="button"
               onClick={chat.reset}
@@ -41,15 +71,29 @@ export default function Page() {
               <RotateCcw size={12} />
               New chat
             </button>
+            <button
+              type="button"
+              onClick={() => void logout()}
+              className="inline-flex items-center gap-1.5 rounded-full border border-white/10 px-3 py-1 text-xs text-muted transition hover:border-rose-400/40 hover:text-rose-200"
+            >
+              <LogOut size={12} />
+              Sign out
+            </button>
           </div>
         </header>
 
         <StatStrip messages={chat.messages} />
-
         <ChatView messages={chat.messages} busy={chat.busy} onSend={chat.send} />
-
         <Composer mode={chat.mode} busy={chat.busy} onSend={chat.send} />
       </main>
     </div>
+  );
+}
+
+export default function Page() {
+  return (
+    <AuthProvider>
+      <AppShell />
+    </AuthProvider>
   );
 }

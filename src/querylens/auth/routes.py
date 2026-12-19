@@ -57,6 +57,7 @@ class RegisteredOut(BaseModel):
 
 class MeOut(BaseModel):
     user_id: str
+    email: str
 
 
 def _client_ip(request: Request) -> str:
@@ -192,6 +193,6 @@ def build_router(
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED, detail="not authenticated"
             )
-        return MeOut(user_id=str(user.id))
+        return MeOut(user_id=str(user.id), email=user.email)
 
     return router

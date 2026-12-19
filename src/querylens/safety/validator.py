@@ -351,7 +351,7 @@ def validate(sql_text: str, policy: Policy | None = None) -> ValidatedQuery:
                 f"schema {ref.schema!r} is not allowed",
             )
 
-        if ref.name not in policy.allowed_tables:
+        if ref.name in policy.denied_tables:
             raise ValidationError(
                 RuleCode.TABLE_NOT_ALLOWED,
                 f"table {ref.name!r} is not allowed",

@@ -9,15 +9,16 @@ Run with::
 
 from __future__ import annotations
 
+import logging
 import threading
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from datetime import date
 from typing import Any
 
 import psycopg
 import redis
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
@@ -27,22 +28,35 @@ from querylens.analysis.service import AnalysisReport, run_analysis
 from querylens.app import make_cache, make_graph
 from querylens.auth.cookies import CookieSettings
 from querylens.auth.denylist import Denylist
-from querylens.auth.dependencies import make_current_user
+from querylens.auth.dependencies import AuthContext, make_current_user
 from querylens.auth.ratelimit import LoginLimiter
 from querylens.auth.routes import build_router
 from querylens.auth.tokens import check_secret
 from querylens.config import Settings, load_settings
+from querylens.databases.routes import build_database_router
+from querylens.databases.store import DatabaseNotFound, resolve_dsn
 from querylens.export import ExportRefused, stream_csv
 from querylens.llm import LLM, build_llm
+from querylens.observability import (
+    REQUEST_ID_HEADER,
+    bind_request_id,
+    configure_logging,
+    configure_tracing,
+    current_request_id,
+    new_request_id,
+    tracer,
+)
 from querylens.pipeline.conversation import Conversation
 from querylens.pipeline.explain import JoinCheck
 from querylens.pipeline.graph import Answer, PipelineGraph
 from querylens.pipeline.session import RedisSessionStore, SessionStore
 from querylens.safety.errors import ExecutionError, ValidationError
+from querylens.safety.pools import PoolRegistry
 from querylens.schema.introspect import introspect
 from querylens.schema.models import Schema
 
 SESSION_ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
+log = logging.getLogger("querylens.api")
 
 
 class QueryRequest(BaseModel):
@@ -89,6 +103,8 @@ class QueryResponse(BaseModel):
     tokens: int
     latency_ms: float
     attempts: int = 1
+    chart: dict[str, Any] | None = None
+    chart_skipped: str | None = None
     analysis: AnalysisOut | None = None
 
 
@@ -117,6 +133,8 @@ def _answer_response(session_id: str, result: Answer) -> QueryResponse:
         tokens=result.tokens,
         latency_ms=result.latency_ms,
         attempts=result.attempts,
+        chart=result.chart,
+        chart_skipped=result.chart_skipped,
     )
 
 
@@ -171,20 +189,13 @@ def create_app(
 ) -> FastAPI:
     """Build the FastAPI application.
 
-    Args:
-        settings: Runtime settings. Defaults to `load_settings()`.
-        llm: Model interface. Defaults to the configured provider.
-        schema_loader: Schema override for tests.
-        auth_connect: Returns a context manager yielding a psycopg connection to
-            the application database. Tests inject their own.
-        redis_client: Redis client for sessions, the denylist, and the rate limiter.
-            Tests inject a fake.
-
     Raises:
         ValueError: If the JWT secret is missing or too short, or no auth
             database is configured.
     """
     cfg = settings or load_settings()
+    configure_logging()
+    configure_tracing()
     check_secret(cfg.jwt_secret)
     if auth_connect is None and not cfg.auth_dsn:
         raise ValueError("QUERYLENS_AUTH_DSN must be set")
@@ -201,12 +212,19 @@ def create_app(
     denylist = Denylist(store=redis_client)
     limiter = LoginLimiter(store=redis_client)
 
+    registry = PoolRegistry(
+        policy=cfg.policy,
+        min_size=cfg.db_pool_min,
+        max_size=cfg.db_pool_max,
+        timeout_s=cfg.db_pool_timeout_s,
+    )
+
     if auth_connect is None:
-        dsn = cfg.auth_dsn
+        dsn_auth = cfg.auth_dsn
 
         @contextmanager
         def connect() -> Iterator[psycopg.Connection[Any]]:
-            with psycopg.connect(dsn) as conn:
+            with psycopg.connect(dsn_auth) as conn:
                 yield conn
 
         auth_connect = connect
@@ -218,7 +236,7 @@ def create_app(
 
     def graph_for(database_id: str, dsn: str) -> PipelineGraph:
         with lock:
-            graph = graphs.get(database_id)
+            graph = graphs.get(dsn)
             if graph is None:
                 graph = make_graph(
                     dsn=dsn,
@@ -227,9 +245,25 @@ def create_app(
                     sample_allowlist=cfg.sample_allowlist,
                     schema_loader=schema_loader,
                     cache=make_cache(cfg.redis_url, database_id),
+                    registry=registry,
                 )
-                graphs[database_id] = graph
+                graphs[dsn] = graph
             return graph
+
+    def resolve_database(user_id: Any, database_id: str) -> str:
+        """Return the DSN for a database id, or raise 404."""
+        dsn = cfg.databases.get(database_id)
+        if dsn is not None:
+            return dsn
+        if not cfg.encryption_key:
+            raise HTTPException(status_code=404, detail=f"unknown database_id {database_id!r}")
+        try:
+            with auth_connect() as conn:
+                return resolve_dsn(conn, user_id, database_id, cfg.encryption_key)
+        except DatabaseNotFound:
+            raise HTTPException(
+                status_code=404, detail=f"unknown database_id {database_id!r}"
+            ) from None
 
     def run_analysis_turn(
         conversation: Conversation,
@@ -239,12 +273,22 @@ def create_app(
     ) -> QueryResponse:
         structure: Schema | None
         try:
-            structure = introspect(dsn, sample_allowlist=cfg.sample_allowlist)
+            structure = introspect(
+                dsn,
+                sample_allowlist=cfg.sample_allowlist,
+                pool_connection=registry.connection,
+            )
         except Exception:
+            log.warning("schema introspection failed; joins will be marked uncertain")
             structure = None
         try:
-            report = run_analysis(intent, dsn, cfg, prose, date.today(), structure)
+            with tracer().start_as_current_span("analysis.run") as span:
+                span.set_attribute("analysis.kind", intent.kind)
+                report = run_analysis(
+                    intent, dsn, cfg, prose, date.today(), structure, registry=registry
+                )
         except ExecutionError as exc:
+            log.warning("analysis failed: %s", exc.category)
             return _error_response(conversation.session_id, exc.message, exc.category)
         except ValidationError as exc:
             return _error_response(conversation.session_id, exc.message, "validation")
@@ -253,14 +297,31 @@ def create_app(
         )
         return _analysis_response(conversation.session_id, report)
 
-    app = FastAPI(title="QueryLens", version="0.5.0")
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        yield
+        registry.close()
+
+    app = FastAPI(title="QueryLens", version="0.7.0", lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(cfg.cors_origins),
         allow_credentials=True,
-        allow_methods=["GET", "POST"],
-        allow_headers=["Content-Type", "Authorization"],
+        allow_methods=["GET", "POST", "DELETE"],
+        allow_headers=["Content-Type", "Authorization", REQUEST_ID_HEADER],
+        expose_headers=[REQUEST_ID_HEADER],
     )
+
+    @app.middleware("http")
+    async def request_id_middleware(
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        request_id = new_request_id(request.headers.get(REQUEST_ID_HEADER))
+        with bind_request_id(request_id):
+            response = await call_next(request)
+        response.headers[REQUEST_ID_HEADER] = request_id
+        return response
 
     app.include_router(
         build_router(
@@ -272,37 +333,52 @@ def create_app(
             cookies=CookieSettings(secure=cfg.cookie_secure),
         )
     )
+    app.include_router(
+        build_database_router(
+            connect=auth_connect,
+            current_user=current_user,
+            encryption_key=cfg.encryption_key,
+            builtin=dict(cfg.databases),
+        )
+    )
 
     @app.post("/query", response_model=QueryResponse)
     def query(req: QueryRequest, request: Request) -> QueryResponse:
-        current_user(request)  # raises 401 when the bearer token is missing or invalid
-
-        dsn = cfg.databases.get(req.database_id)
-        if dsn is None:
-            raise HTTPException(status_code=404, detail=f"unknown database_id {req.database_id!r}")
+        auth: AuthContext = current_user(request)
+        dsn = resolve_database(auth.user_id, req.database_id)
+        log.info("query received", extra={"stage": "api", "category": req.database_id})
 
         conversation = Conversation(graph_for(req.database_id, dsn), sessions, req.session_id)
 
-        if conversation.pending is None:
-            intent = detect_intent(req.question)
-            if intent.kind != "none":
-                return run_analysis_turn(conversation, req.question, intent, dsn)
+        with tracer().start_as_current_span("api.query") as span:
+            span.set_attribute("request.id", current_request_id() or "")
+            span.set_attribute("database.id", req.database_id)
 
-        try:
-            result = conversation.ask(req.question)
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        return _answer_response(conversation.session_id, result)
+            if conversation.pending is None:
+                intent = detect_intent(req.question)
+                if intent.kind != "none":
+                    return run_analysis_turn(conversation, req.question, intent, dsn)
+
+            try:
+                result = conversation.ask(req.question)
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            log.info(
+                "query answered",
+                extra={
+                    "stage": "api",
+                    "attempt": result.attempts,
+                    "category": result.error_category,
+                },
+            )
+            return _answer_response(conversation.session_id, result)
 
     @app.post("/export.csv")
     def export_csv(req: ExportRequest, request: Request) -> StreamingResponse:
-        current_user(request)  # raises 401 when the bearer token is missing or invalid
+        auth: AuthContext = current_user(request)
+        dsn = resolve_database(auth.user_id, req.database_id)
 
-        dsn = cfg.databases.get(req.database_id)
-        if dsn is None:
-            raise HTTPException(status_code=404, detail=f"unknown database_id {req.database_id!r}")
-
-        chunks = stream_csv(dsn, req.sql, cfg.policy)
+        chunks = stream_csv(dsn, req.sql, cfg.policy, registry=registry)
         try:
             first = next(chunks)
         except ExportRefused as exc:

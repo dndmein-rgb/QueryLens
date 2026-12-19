@@ -37,6 +37,7 @@ from querylens.config import Settings
 from querylens.llm import LLM
 from querylens.pipeline.explain import JoinCheck, build_explanation
 from querylens.safety.executor import run_query
+from querylens.safety.pools import PoolRegistry
 from querylens.safety.validator import validate
 from querylens.schema.models import Schema
 
@@ -50,8 +51,7 @@ MONEY_PLACES = Decimal("0.01")
 PERCENT_PLACES = Decimal("0.1")
 Z_PLACES = Decimal("0.01")
 
-#: How the summary text was produced. The UI shows this, so users know whether
-#: the wording came from the model, was checked, or is the deterministic fallback.
+#: How the summary text was produced. The UI shows this.
 SummarySource = Literal[
     "model",
     "deterministic",
@@ -75,12 +75,7 @@ REVENUE_ASSUMPTION = "Revenue is payments on orders that are not cancelled, date
 
 @dataclass(frozen=True)
 class Summary:
-    """Summary text and how it was produced.
-
-    Attributes:
-        text: The text to show the user.
-        source: Where the text came from. See `SummarySource`.
-    """
+    """Summary text and how it was produced."""
 
     text: str
     source: SummarySource
@@ -96,9 +91,9 @@ class AnalysisReport:
         summary_source: How the summary was produced.
         columns: Column names of the result table.
         rows: Result table rows, already rounded for display.
-        sql: The SQL that produced the table. It is safe to re-run and to use as a follow-up base.
+        sql: The SQL that produced the table.
         tables: Base tables the SQL reads.
-        joins: Join checks for the SQL, using the same explainer as the SQL path.
+        joins: Join checks for the SQL.
         assumptions: Interpretations the user should know about.
         totals: Headline figures for comparisons, or None.
         anomalies: Flagged months for scans, or empty.
@@ -145,9 +140,6 @@ def coverage_note(data_end: dt.date | None) -> str:
 def anchor_for(today: dt.date, data_end: dt.date | None) -> dt.date:
     """The date that "last month" and similar phrases are measured from.
 
-    The day after the last order is used, so the month containing the last
-    order counts as complete. Without order data, the real date is used.
-
     Args:
         today: The real reference date.
         data_end: The date of the latest order, or None if there are none.
@@ -160,9 +152,18 @@ def anchor_for(today: dt.date, data_end: dt.date | None) -> dt.date:
     return min(today, data_end + dt.timedelta(days=1))
 
 
-def fetch_data_end(dsn: str, settings: Settings) -> dt.date | None:
+def fetch_data_end(
+    dsn: str,
+    settings: Settings,
+    registry: PoolRegistry | None = None,
+) -> dt.date | None:
     """Date of the most recent order, or None if the table is empty."""
-    result = run_query(dsn, validate(build_last_order_sql(), settings.policy), settings.policy)
+    result = run_query(
+        dsn,
+        validate(build_last_order_sql(), settings.policy),
+        settings.policy,
+        registry=registry,
+    )
     value = result.rows[0][0] if result.rows else None
     if isinstance(value, dt.datetime):
         return value.date()
@@ -190,19 +191,7 @@ def fallback_summary(result: ComparisonResult, note: str) -> str:
 
 
 def summarize(llm: LLM, result: ComparisonResult, note: str) -> Summary:
-    """Ask the model for a summary and accept it only if its figures are grounded.
-
-    An empty comparison never calls the model. A provider failure is not an
-    error for the user, because the computed figures are still correct.
-
-    Args:
-        llm: The model interface.
-        result: The computed comparison.
-        note: The coverage sentence to include in deterministic text.
-
-    Returns:
-        The summary text and its source.
-    """
+    """Ask the model for a summary and accept it only if its figures are grounded."""
     if result.current_total == 0 and result.previous_total == 0:
         return Summary(fallback_summary(result, note), "fallback_empty")
 
@@ -236,9 +225,18 @@ def run_comparison(
     anchor: dt.date,
     data_end: dt.date | None,
     schema: Schema | None,
+    registry: PoolRegistry | None = None,
 ) -> AnalysisReport:
     """Compare two periods, measured from the data anchor, and describe the result."""
-    result = compare_periods(dsn, settings, intent.period, intent.dimension, anchor, intent.offset)
+    result = compare_periods(
+        dsn,
+        settings,
+        intent.period,
+        intent.dimension,
+        anchor,
+        intent.offset,
+        registry=registry,
+    )
     current, previous = resolve_periods(intent.period, anchor, intent.offset)
     note = coverage_note(data_end)
     summary = summarize(llm, result, note)
@@ -286,12 +284,18 @@ def run_comparison(
     )
 
 
-def monthly_series(dsn: str, settings: Settings, anchor: dt.date) -> list[tuple[str, Decimal]]:
+def monthly_series(
+    dsn: str,
+    settings: Settings,
+    anchor: dt.date,
+    registry: PoolRegistry | None = None,
+) -> list[tuple[str, Decimal]]:
     """Full-month revenue as ``(YYYY-MM, revenue)`` pairs in time order, up to the anchor."""
     result = run_query(
         dsn,
         validate(build_monthly_revenue_sql(anchor), settings.policy),
         settings.policy,
+        registry=registry,
     )
     series: list[tuple[str, Decimal]] = []
     for month, revenue in result.rows:
@@ -301,15 +305,7 @@ def monthly_series(dsn: str, settings: Settings, anchor: dt.date) -> list[tuple[
 
 
 def describe_anomalies(flagged: list[Anomaly], checked: int) -> str:
-    """Describe a year-over-year scan in plain text. Every figure is a computed value.
-
-    Args:
-        flagged: Anomalies from `detect_yoy_anomalies`.
-        checked: How many months had a same-month comparison last year.
-
-    Returns:
-        The description.
-    """
+    """Describe a year-over-year scan in plain text. Every figure is a computed value."""
     if checked < MIN_YOY_POINTS:
         return (
             "Not enough months have a same-month comparison from last year to scan. "
@@ -337,9 +333,10 @@ def run_anomaly(
     anchor: dt.date,
     data_end: dt.date | None,
     schema: Schema | None,
+    registry: PoolRegistry | None = None,
 ) -> AnalysisReport:
     """Scan monthly revenue for months that differ from the same month last year."""
-    series = monthly_series(dsn, settings, anchor)
+    series = monthly_series(dsn, settings, anchor, registry=registry)
     ratios = yoy_ratios(series)
     flagged = detect_yoy_anomalies(series)
     sql = build_monthly_revenue_sql(anchor)
@@ -385,6 +382,7 @@ def run_analysis(
     llm: LLM,
     today: dt.date,
     schema: Schema | None = None,
+    registry: PoolRegistry | None = None,
 ) -> AnalysisReport:
     """Dispatch an analysis intent to its runner, anchored to the data.
 
@@ -394,7 +392,8 @@ def run_analysis(
         settings: Supplies the policy.
         llm: Used only for comparison wording.
         today: The real reference date. Capped by the data's last order.
-        schema: Structured schema, for join checks. Joins are uncertain without it.
+        schema: Structured schema, for join checks.
+        registry: Pool registry for execution. Direct connections when None.
 
     Returns:
         The analysis report.
@@ -405,8 +404,8 @@ def run_analysis(
     if intent.kind not in ("compare", "anomaly"):
         raise ValueError("intent does not request analysis")
 
-    data_end = fetch_data_end(dsn, settings)
+    data_end = fetch_data_end(dsn, settings, registry=registry)
     anchor = anchor_for(today, data_end)
     if intent.kind == "compare":
-        return run_comparison(intent, dsn, settings, llm, anchor, data_end, schema)
-    return run_anomaly(dsn, settings, anchor, data_end, schema)
+        return run_comparison(intent, dsn, settings, llm, anchor, data_end, schema, registry)
+    return run_anomaly(dsn, settings, anchor, data_end, schema, registry)

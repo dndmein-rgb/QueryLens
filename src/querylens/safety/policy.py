@@ -9,22 +9,20 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-#: Tables the assistant may read. Everything else, including system catalogs, is refused.
-ALLOWED_TABLES: frozenset[str] = frozenset(
+#: Tables the assistant may never read, even in the public schema. Keep
+#: credentials, session tokens, and migration metadata here.
+DENIED_TABLES: frozenset[str] = frozenset(
     {
-        "regions",
-        "categories",
-        "suppliers",
-        "products",
-        "product_suppliers",
-        "customers",
-        "orders",
-        "order_items",
-        "payments",
-        "returns",
+        "account",
+        "session",
+        "verification",
+        "_prisma_migrations",
+        "refresh_tokens",
+        "users",
+        "registered_databases",
+        "query_audit",
     }
 )
-
 #: Schemas a table reference may name. An empty string means "unqualified",
 #: which resolves through search_path to public.
 ALLOWED_SCHEMAS: frozenset[str] = frozenset({"", "public"})
@@ -90,7 +88,7 @@ class Policy:
         idle_timeout_ms: Server-side limit on an idle open transaction.
     """
 
-    allowed_tables: frozenset[str] = ALLOWED_TABLES
+    denied_tables: frozenset[str] = DENIED_TABLES
     allowed_functions: frozenset[str] = ALLOWED_FUNCTIONS
     denied_functions: frozenset[str] = DENIED_FUNCTIONS
     row_limit: int = 1000
