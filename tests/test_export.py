@@ -1,3 +1,4 @@
+import fakeredis
 import pytest
 from fastapi.testclient import TestClient
 
@@ -6,6 +7,9 @@ from querylens.config import Settings
 from querylens.export import TRUNCATION_MARKER, ExportRefused, stream_csv
 from querylens.llm import ScriptedLLM
 from querylens.safety.policy import Policy
+from tests.helpers import TEST_SECRET, _no_db, auth_headers
+
+UNUSED_AUTH = "postgresql://unused"
 
 
 def _client(dsn: str, policy: Policy | None = None) -> TestClient:
@@ -14,8 +18,17 @@ def _client(dsn: str, policy: Policy | None = None) -> TestClient:
         databases={"sample": dsn},
         policy=policy or Policy(),
         model="test-model",
+        jwt_secret=TEST_SECRET,
+        auth_dsn=UNUSED_AUTH,
     )
-    return TestClient(create_app(settings, llm=ScriptedLLM([]), schema_loader=lambda: "x"))
+    app = create_app(
+        settings,
+        llm=ScriptedLLM([]),
+        schema_loader=lambda: "x",
+        auth_connect=_no_db,
+        redis_client=fakeredis.FakeRedis(decode_responses=True),
+    )
+    return TestClient(app)
 
 
 def test_export_returns_csv_with_header(ro_dsn: str) -> None:
@@ -23,6 +36,7 @@ def test_export_returns_csv_with_header(ro_dsn: str) -> None:
     response = client.post(
         "/export.csv",
         json={"sql": "SELECT id, name FROM regions ORDER BY id"},
+        headers=auth_headers(),
     )
     assert response.status_code == 200, response.text
     assert response.headers["content-type"].startswith("text/csv")
@@ -44,7 +58,11 @@ def test_export_without_truncation_has_no_marker(ro_dsn: str) -> None:
 
 
 def test_export_rejects_writes_with_422(ro_dsn: str) -> None:
-    response = _client(ro_dsn).post("/export.csv", json={"sql": "DELETE FROM regions"})
+    response = _client(ro_dsn).post(
+        "/export.csv",
+        json={"sql": "DELETE FROM regions"},
+        headers=auth_headers(),
+    )
     assert response.status_code == 422
 
 

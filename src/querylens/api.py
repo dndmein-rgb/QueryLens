@@ -1,22 +1,23 @@
-"""HTTP API: ``POST /query`` answers a question and keeps a conversation.
-``POST /export.csv`` streams a validated query as CSV.
+"""HTTP API: auth endpoints, ``POST /query``, and ``POST /export.csv``.
 
-Run it with::
+Run with::
 
     uv run uvicorn querylens.api:create_app --factory --reload
 
-Analysis questions (comparisons and anomaly scans) are routed before the SQL
-pipeline, unless the session is waiting for a clarification reply.
+``/query`` and ``/export.csv`` require a bearer access token.
 """
 
 from __future__ import annotations
 
 import threading
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import date
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+import psycopg
+import redis
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
@@ -24,51 +25,38 @@ from pydantic import BaseModel, Field
 from querylens.analysis.intent import Intent, detect_intent
 from querylens.analysis.service import AnalysisReport, run_analysis
 from querylens.app import make_cache, make_graph
-from querylens.chat import make_session_store
+from querylens.auth.cookies import CookieSettings
+from querylens.auth.denylist import Denylist
+from querylens.auth.dependencies import make_current_user
+from querylens.auth.ratelimit import LoginLimiter
+from querylens.auth.routes import build_router
+from querylens.auth.tokens import check_secret
 from querylens.config import Settings, load_settings
 from querylens.export import ExportRefused, stream_csv
 from querylens.llm import LLM, build_llm
 from querylens.pipeline.conversation import Conversation
 from querylens.pipeline.explain import JoinCheck
 from querylens.pipeline.graph import Answer, PipelineGraph
-from querylens.pipeline.session import SessionStore
+from querylens.pipeline.session import RedisSessionStore, SessionStore
 from querylens.safety.errors import ExecutionError, ValidationError
 from querylens.schema.introspect import introspect
 from querylens.schema.models import Schema
 
-# Session ids become Redis keys, so only URL-safe characters are accepted.
 SESSION_ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
 
 
 class QueryRequest(BaseModel):
-    """Body of ``POST /query``.
-
-    Attributes:
-        question: The message. For a pending clarification it is the user's answer.
-        database_id: A key from `Settings.databases`.
-        session_id: Omit to start a new conversation. Send the returned id to continue.
-    """
-
     question: str = Field(min_length=1, max_length=500)
     database_id: str = Field(default="sample", max_length=64)
     session_id: str | None = Field(default=None, pattern=SESSION_ID_PATTERN)
 
 
 class ExportRequest(BaseModel):
-    """Body of ``POST /export.csv``.
-
-    Attributes:
-        sql: The SQL to run. It goes through the same validator as /query.
-        database_id: A key from `Settings.databases`.
-    """
-
     sql: str = Field(min_length=1, max_length=5000)
     database_id: str = Field(default="sample", max_length=64)
 
 
 class JoinOut(BaseModel):
-    """One join check, as returned to clients."""
-
     left: str
     right: str
     confidence: str
@@ -76,15 +64,6 @@ class JoinOut(BaseModel):
 
 
 class AnalysisOut(BaseModel):
-    """Analysis-specific fields, present only for comparison and anomaly answers.
-
-    Attributes:
-        kind: ``compare`` or ``anomaly``.
-        grounded: True when the summary's figures were verified.
-        totals: Headline figures for comparisons.
-        anomalies: Flagged months for scans.
-    """
-
     kind: str
     grounded: bool
     summary_source: str
@@ -93,12 +72,6 @@ class AnalysisOut(BaseModel):
 
 
 class QueryResponse(BaseModel):
-    """Body returned by ``POST /query``.
-
-    Money values arrive as strings because Pydantic serializes `Decimal` that way.
-    Floats would introduce rounding error in the response.
-    """
-
     session_id: str
     sql: str | None
     explanation: str
@@ -121,10 +94,7 @@ class QueryResponse(BaseModel):
 
 def _join_out(check: JoinCheck) -> JoinOut:
     return JoinOut(
-        left=check.left,
-        right=check.right,
-        confidence=check.confidence,
-        reason=check.reason,
+        left=check.left, right=check.right, confidence=check.confidence, reason=check.reason
     )
 
 
@@ -196,27 +166,57 @@ def create_app(
     settings: Settings | None = None,
     llm: LLM | None = None,
     schema_loader: Callable[[], str] | None = None,
+    auth_connect: Callable[[], Any] | None = None,
+    redis_client: Any | None = None,
 ) -> FastAPI:
     """Build the FastAPI application.
 
     Args:
         settings: Runtime settings. Defaults to `load_settings()`.
-        llm: The model interface. Defaults to the configured provider.
-        schema_loader: Optional schema override, used in tests.
+        llm: Model interface. Defaults to the configured provider.
+        schema_loader: Schema override for tests.
+        auth_connect: Returns a context manager yielding a psycopg connection to
+            the application database. Tests inject their own.
+        redis_client: Redis client for sessions, the denylist, and the rate limiter.
+            Tests inject a fake.
 
-    Returns:
-        A configured FastAPI app.
+    Raises:
+        ValueError: If the JWT secret is missing or too short, or no auth
+            database is configured.
     """
     cfg = settings or load_settings()
+    check_secret(cfg.jwt_secret)
+    if auth_connect is None and not cfg.auth_dsn:
+        raise ValueError("QUERYLENS_AUTH_DSN must be set")
+
     model: LLM = llm or build_llm(cfg.provider, cfg.model)
     prose: LLM = llm or build_llm(cfg.provider, cfg.model, json_mode=False)
-    sessions: SessionStore = make_session_store(cfg.redis_url)
+
+    if redis_client is None:
+        if not cfg.redis_url:
+            raise ValueError("QUERYLENS_REDIS_URL must be set for auth")
+        redis_client = redis.Redis.from_url(cfg.redis_url, decode_responses=True)
+
+    sessions: SessionStore = RedisSessionStore(redis_client)
+    denylist = Denylist(store=redis_client)
+    limiter = LoginLimiter(store=redis_client)
+
+    if auth_connect is None:
+        dsn = cfg.auth_dsn
+
+        @contextmanager
+        def connect() -> Iterator[psycopg.Connection[Any]]:
+            with psycopg.connect(dsn) as conn:
+                yield conn
+
+        auth_connect = connect
+
+    current_user = make_current_user(cfg.jwt_secret, denylist)
 
     graphs: dict[str, PipelineGraph] = {}
     lock = threading.Lock()
 
     def graph_for(database_id: str, dsn: str) -> PipelineGraph:
-        """Return the pipeline for a database, building it on first use."""
         with lock:
             graph = graphs.get(database_id)
             if graph is None:
@@ -237,7 +237,6 @@ def create_app(
         intent: Intent,
         dsn: str,
     ) -> QueryResponse:
-        """Run an analysis question and record it as a turn, so follow-ups can build on it."""
         structure: Schema | None
         try:
             structure = introspect(dsn, sample_allowlist=cfg.sample_allowlist)
@@ -250,35 +249,40 @@ def create_app(
         except ValidationError as exc:
             return _error_response(conversation.session_id, exc.message, "validation")
         conversation.record_turn(
-            question,
-            report.sql,
-            report.summary,
-            report.columns,
-            len(report.rows),
+            question, report.sql, report.summary, report.columns, len(report.rows)
         )
         return _analysis_response(conversation.session_id, report)
 
-    app = FastAPI(title="QueryLens", version="0.4.0")
+    app = FastAPI(title="QueryLens", version="0.5.0")
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(cfg.cors_origins),
+        allow_credentials=True,
         allow_methods=["GET", "POST"],
-        allow_headers=["Content-Type"],
+        allow_headers=["Content-Type", "Authorization"],
+    )
+
+    app.include_router(
+        build_router(
+            connect=auth_connect,
+            secret=cfg.jwt_secret,
+            denylist=denylist,
+            limiter=limiter,
+            current_user=current_user,
+            cookies=CookieSettings(secure=cfg.cookie_secure),
+        )
     )
 
     @app.post("/query", response_model=QueryResponse)
-    def query(req: QueryRequest) -> QueryResponse:
-        """Answer a message in a session. Failures come back in the body with a category."""
+    def query(req: QueryRequest, request: Request) -> QueryResponse:
+        current_user(request)  # raises 401 when the bearer token is missing or invalid
+
         dsn = cfg.databases.get(req.database_id)
         if dsn is None:
-            raise HTTPException(
-                status_code=404,
-                detail=f"unknown database_id {req.database_id!r}",
-            )
+            raise HTTPException(status_code=404, detail=f"unknown database_id {req.database_id!r}")
 
         conversation = Conversation(graph_for(req.database_id, dsn), sessions, req.session_id)
 
-        # A pending clarification always takes the reply, even if it looks like analysis.
         if conversation.pending is None:
             intent = detect_intent(req.question)
             if intent.kind != "none":
@@ -287,24 +291,16 @@ def create_app(
         try:
             result = conversation.ask(req.question)
         except ValueError as exc:
-            # Whitespace-only input passes min_length but is rejected by Conversation.
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return _answer_response(conversation.session_id, result)
 
     @app.post("/export.csv")
-    def export_csv(req: ExportRequest) -> StreamingResponse:
-        """Stream a validated query as CSV.
+    def export_csv(req: ExportRequest, request: Request) -> StreamingResponse:
+        current_user(request)  # raises 401 when the bearer token is missing or invalid
 
-        Rejected SQL returns 422 before any bytes are sent. The first chunk is
-        pulled eagerly so validation and connection errors surface as HTTP
-        errors, not as a broken stream after headers are out.
-        """
         dsn = cfg.databases.get(req.database_id)
         if dsn is None:
-            raise HTTPException(
-                status_code=404,
-                detail=f"unknown database_id {req.database_id!r}",
-            )
+            raise HTTPException(status_code=404, detail=f"unknown database_id {req.database_id!r}")
 
         chunks = stream_csv(dsn, req.sql, cfg.policy)
         try:
@@ -326,3 +322,8 @@ def create_app(
         )
 
     return app
+
+
+def default_app() -> FastAPI:
+    """Entry point for `uvicorn querylens.api:create_app --factory`."""
+    return create_app()

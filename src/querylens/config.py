@@ -56,6 +56,9 @@ class Settings:
     eval_delay_s: float = 0.0
     redis_url: str | None = None
     cors_origins: tuple[str, ...] = ("http://localhost:3000",)
+    jwt_secret: str = ""
+    auth_dsn: str = ""
+    cookie_secure: bool = True
 
 
 def _parse_provider(raw: str) -> Provider:
@@ -107,20 +110,14 @@ def _parse_delay(raw: str) -> float:
 
 
 def load_settings() -> Settings:
-    """Build `Settings` from environment variables with defaults.
-
-    Recognized variables: ``QUERYLENS_RO_DSN``, ``QUERYLENS_PROVIDER``,
-    ``QUERYLENS_MODEL``, ``QUERYLENS_EVAL_DELAY_S``. The API key comes from
-    ``GROQ_API_KEY`` or ``GEMINI_API_KEY`` and is read when the LLM is built.
-
-    Returns:
-        A populated `Settings` instance.
-
-    Raises:
-        ValueError: If a variable has an unsupported value.
-    """
+    """Build Settings from environment variables with defaults."""
     ro_dsn = os.environ.get("QUERYLENS_RO_DSN", DEFAULT_RO_DSN)
     provider = _parse_provider(os.environ.get("QUERYLENS_PROVIDER", DEFAULT_PROVIDER))
+
+    jwt_secret = os.environ.get("QUERYLENS_JWT_SECRET", "")
+    auth_dsn = os.environ.get("QUERYLENS_AUTH_DSN", "")
+    cookie_secure = os.environ.get("QUERYLENS_COOKIE_SECURE", "1") != "0"
+
     return Settings(
         readonly_dsn=ro_dsn,
         provider=provider,
@@ -129,6 +126,12 @@ def load_settings() -> Settings:
         eval_delay_s=_parse_delay(os.environ.get("QUERYLENS_EVAL_DELAY_S", "0")),
         redis_url=os.environ.get("QUERYLENS_REDIS_URL") or None,
         cors_origins=_parse_origins(
-            os.environ.get("QUERYLENS_CORS_ORIGINS", "http://localhost:3000")
+            os.environ.get(
+                "QUERYLENS_CORS_ORIGINS",
+                "http://localhost:3000",
+            )
         ),
+        jwt_secret=jwt_secret,
+        auth_dsn=auth_dsn,
+        cookie_secure=cookie_secure,
     )
