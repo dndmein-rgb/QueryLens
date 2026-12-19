@@ -78,6 +78,7 @@ class AttemptRecord:
     number: int
     error_category: str | None
     tokens: int
+    rule: str | None = None
 
 
 @dataclass(frozen=True)

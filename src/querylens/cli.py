@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,35 @@ from querylens.llm import LLMError, build_llm
 from querylens.pipeline.graph import Answer, answer
 
 MAX_PRINTED_ROWS = 20
+
+
+def _audit(last: int) -> int:
+    """Print recent audit rows. Needs the auth database and the audit table."""
+    from querylens.audit import recent_audit
+    from querylens.config import load_settings as _settings
+    from querylens.observability import configure_logging
+
+    configure_logging()
+    settings = _settings()
+    if not settings.auth_dsn:
+        print("QUERYLENS_AUTH_DSN is not set", file=sys.stderr)
+        return 1
+
+    import psycopg
+
+    @contextmanager
+    def connect():
+        with psycopg.connect(settings.auth_dsn) as conn:
+            yield conn
+
+    for row in recent_audit(connect, limit=last):
+        question = (row["question"] or "")[:60]
+        print(
+            f"{row['created_at']:%Y-%m-%d %H:%M:%S} "
+            f"{row['outcome']:<9} rows={row['row_count']} "
+            f"tokens={row['tokens']} {row['latency_ms']} ms  {question}"
+        )
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -46,6 +76,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     evaluate = sub.add_parser("eval", help="run the gold-set evaluation")
     evaluate.add_argument("--gold", type=Path, default=Path("evals/gold/phase1.jsonl"))
 
+    audit_cmd = sub.add_parser("audit", help="show recent audited questions")
+    audit_cmd.add_argument("--last", type=int, default=20, help="rows to show (1-500)")
+
     args = parser.parse_args(argv)
 
     try:
@@ -54,6 +87,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _ask(settings, args.question, args.db)
         if args.command == "chat":
             return _chat(settings, args.db, args.session)
+        if args.command == "audit":
+            return _audit(args.last)
         return _eval(settings, args.gold)
     except (LLMError, ValueError) as exc:
         # Configuration problems get a one-line message, not a traceback.

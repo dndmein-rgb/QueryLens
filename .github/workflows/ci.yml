@@ -35,7 +35,8 @@ jobs:
           for f in infra/docker/init/01_schema.sql \
                     infra/docker/init/02_readonly_role.sql \
                     infra/docker/init/03_auth.sql \
-                    infra/docker/init/04_databases.sql; do
+                    infra/docker/init/04_databases.sql \
+                    infra/docker/init/05_audit.sql; do
             psql -v ON_ERROR_STOP=1 -h localhost -p 5433 -U querylens -d sample_business -f "$f"
           done
       - run: uv run pyright

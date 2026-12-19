@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from datetime import date
@@ -26,6 +27,7 @@ from pydantic import BaseModel, Field
 from querylens.analysis.intent import Intent, detect_intent
 from querylens.analysis.service import AnalysisReport, run_analysis
 from querylens.app import make_cache, make_graph
+from querylens.audit import AuditRecord, write_audit
 from querylens.auth.cookies import CookieSettings
 from querylens.auth.denylist import Denylist
 from querylens.auth.dependencies import AuthContext, make_current_user
@@ -38,6 +40,7 @@ from querylens.databases.store import DatabaseNotFound, resolve_dsn
 from querylens.export import ExportRefused, stream_csv
 from querylens.llm import LLM, build_llm
 from querylens.observability import (
+    NO_REQUEST,
     REQUEST_ID_HEADER,
     bind_request_id,
     configure_logging,
@@ -54,6 +57,7 @@ from querylens.safety.errors import ExecutionError, ValidationError
 from querylens.safety.pools import PoolRegistry
 from querylens.schema.introspect import introspect
 from querylens.schema.models import Schema
+from querylens.token_cap import DailyTokenCap
 
 SESSION_ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
 log = logging.getLogger("querylens.api")
@@ -180,6 +184,25 @@ def _error_response(session_id: str, message: str, category: str) -> QueryRespon
     )
 
 
+def _outcome(result: Answer) -> str:
+    """Map a pipeline answer to an audit outcome."""
+    if result.clarification_question is not None:
+        return "clarify"
+    if result.error_category == "validation":
+        return "rejected"
+    if result.error is not None:
+        return "error"
+    return "answered"
+
+
+def _validation_rule(result: Answer) -> str | None:
+    """The validation rule from the last failed attempt, if validation rejected SQL."""
+    for record in reversed(result.attempt_log):
+        if record.error_category == "validation":
+            return record.rule
+    return None
+
+
 def create_app(
     settings: Settings | None = None,
     llm: LLM | None = None,
@@ -211,6 +234,7 @@ def create_app(
     sessions: SessionStore = RedisSessionStore(redis_client)
     denylist = Denylist(store=redis_client)
     limiter = LoginLimiter(store=redis_client)
+    token_cap = DailyTokenCap(store=redis_client, cap=cfg.daily_token_cap)
 
     registry = PoolRegistry(
         policy=cfg.policy,
@@ -342,27 +366,110 @@ def create_app(
         )
     )
 
+    def audit(
+        *,
+        request_id: str,
+        user_id: Any,
+        req: QueryRequest,
+        session_id: str | None,
+        outcome: str,
+        started: float,
+        sql: str | None = None,
+        error_category: str | None = None,
+        validation_rule: str | None = None,
+        row_count: int | None = None,
+        tokens: int = 0,
+    ) -> None:
+        """Write one audit row. Never raises, so auditing cannot break an answer."""
+        record = AuditRecord(
+            request_id=request_id,
+            user_id=user_id,
+            database_id=req.database_id,
+            session_id=session_id,
+            question=req.question,
+            sql=sql,
+            outcome=outcome,
+            error_category=error_category,
+            validation_rule=validation_rule,
+            row_count=row_count,
+            tokens=tokens,
+            latency_ms=round((time.perf_counter() - started) * 1000, 1),
+        )
+        try:
+            write_audit(auth_connect, record)
+        except Exception:
+            log.exception("audit write failed", extra={"stage": "audit"})
+
     @app.post("/query", response_model=QueryResponse)
     def query(req: QueryRequest, request: Request) -> QueryResponse:
+        started = time.perf_counter()
+        request_id = current_request_id() or NO_REQUEST
         auth: AuthContext = current_user(request)
         dsn = resolve_database(auth.user_id, req.database_id)
         log.info("query received", extra={"stage": "api", "category": req.database_id})
 
         conversation = Conversation(graph_for(req.database_id, dsn), sessions, req.session_id)
+        session_id = conversation.session_id
+
+        if token_cap.is_exhausted():
+            audit(
+                request_id=request_id,
+                user_id=auth.user_id,
+                req=req,
+                session_id=session_id,
+                outcome="capped",
+                started=started,
+                error_category="cap",
+            )
+            return _error_response(
+                session_id,
+                "The daily usage limit has been reached. Please try again tomorrow.",
+                "cap",
+            )
 
         with tracer().start_as_current_span("api.query") as span:
-            span.set_attribute("request.id", current_request_id() or "")
+            span.set_attribute("request.id", request_id)
             span.set_attribute("database.id", req.database_id)
 
             if conversation.pending is None:
                 intent = detect_intent(req.question)
                 if intent.kind != "none":
-                    return run_analysis_turn(conversation, req.question, intent, dsn)
+                    response = run_analysis_turn(conversation, req.question, intent, dsn)
+                    token_cap.record(response.tokens)
+                    audit(
+                        request_id=request_id,
+                        user_id=auth.user_id,
+                        req=req,
+                        session_id=session_id,
+                        outcome="error" if response.error else "answered",
+                        started=started,
+                        sql=response.sql,
+                        error_category=response.error_category,
+                        row_count=len(response.rows),
+                        tokens=response.tokens,
+                    )
+                    return response
 
             try:
                 result = conversation.ask(req.question)
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+            token_cap.record(result.tokens)
+            outcome = _outcome(result)
+            audit(
+                request_id=request_id,
+                user_id=auth.user_id,
+                req=req,
+                session_id=session_id,
+                outcome=outcome,
+                started=started,
+                sql=result.sql,
+                error_category=result.error_category,
+                validation_rule=_validation_rule(result),
+                row_count=None if result.error else len(result.rows),
+                tokens=result.tokens,
+            )
             log.info(
                 "query answered",
                 extra={
@@ -371,7 +478,7 @@ def create_app(
                     "category": result.error_category,
                 },
             )
-            return _answer_response(conversation.session_id, result)
+            return _answer_response(session_id, result)
 
     @app.post("/export.csv")
     def export_csv(req: ExportRequest, request: Request) -> StreamingResponse:

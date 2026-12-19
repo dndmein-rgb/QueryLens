@@ -1,0 +1,27 @@
+-- Append-only audit trail for every question. Result rows are never stored.
+-- The application role may INSERT and SELECT only. UPDATE and DELETE are revoked.
+
+CREATE TABLE IF NOT EXISTS query_audit (
+    id           BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    request_id   TEXT NOT NULL,
+    user_id      UUID,
+    database_id  TEXT NOT NULL,
+    session_id   TEXT,
+    question     TEXT NOT NULL,
+    sql          TEXT,
+    outcome      TEXT NOT NULL,
+    error_category TEXT,
+    validation_rule TEXT,
+    row_count    INTEGER,
+    tokens       INTEGER NOT NULL DEFAULT 0,
+    latency_ms   DOUBLE PRECISION NOT NULL DEFAULT 0,
+    CONSTRAINT query_audit_outcome_known
+        CHECK (outcome IN ('answered', 'clarify', 'error', 'rejected', 'capped'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_query_audit_created ON query_audit (created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_query_audit_user ON query_audit (user_id, created_at DESC);
+
+-- Enforce append-only at the database. Revoking from PUBLIC blocks other roles too.
+REVOKE UPDATE, DELETE, TRUNCATE ON query_audit FROM PUBLIC;
