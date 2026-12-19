@@ -31,6 +31,7 @@ jobs:
           --health-timeout 3s
           --health-retries 20
     env:
+      QUERYLENS_AUTH_APP_DSN: postgresql://querylens_app:querylens_app@localhost:5433/sample_business
       QUERYLENS_SAMPLE_DSN: postgresql://querylens:querylens@localhost:5433/sample_business
       QUERYLENS_RO_DSN: postgresql://querylens_ro:querylens_ro@localhost:5433/sample_business
       QUERYLENS_AUTH_DSN: postgresql://querylens:querylens@localhost:5433/sample_business
@@ -78,7 +79,6 @@ jobs:
           --health-timeout 3s
           --health-retries 20
     env:
-      QUERYLENS_AUTH_APP_DSN: postgresql://querylens_app:querylens_app@localhost:5433/sample_business
       QUERYLENS_SAMPLE_DSN: postgresql://querylens:querylens@localhost:5433/sample_business
       QUERYLENS_RO_DSN: postgresql://querylens_ro:querylens_ro@localhost:5433/sample_business
       QUERYLENS_PROVIDER: groq
