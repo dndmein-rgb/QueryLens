@@ -10,12 +10,15 @@ from querylens.config import Settings
 from querylens.llm import LLM, ScriptedLLM
 from querylens.pipeline.graph import PipelineGraph
 from querylens.safety.policy import Policy
+from tests.helpers import TEST_SECRET
 
 STUB_SCHEMA = "regions\n  id int PK\n  name text"
 
 
 def _settings(dsn: str) -> Settings:
-    return Settings(readonly_dsn=dsn, databases={"sample": dsn}, model="test-model")
+    return Settings(
+        readonly_dsn=dsn, databases={"sample": dsn}, model="test-model", jwt_secret=TEST_SECRET
+    )
 
 
 def _graph_with_stub_schema(

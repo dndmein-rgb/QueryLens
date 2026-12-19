@@ -10,6 +10,7 @@ import datetime as dt
 import json
 from pathlib import Path
 
+import psycopg
 import pytest
 
 from querylens.analysis.runner import compare_periods
@@ -51,13 +52,27 @@ def test_breakdown_segments_sum_to_total_change(ro_dsn: str, settings: Settings)
     assert sum(c.delta for c in result.contributions) == result.total_delta
 
 
-def test_west_region_growth_is_visible_in_breakdown(ro_dsn: str, settings: Settings) -> None:
-    result = compare_periods(
-        ro_dsn,
-        settings,
-        period_kind="month",
-        dimension="region",
-        reference=dt.date(2026, 6, 15),
-    )
-    west = next(c for c in result.contributions if c.segment == "West")
-    assert west.current > 0
+def test_west_region_share_of_orders_rises_over_the_period(ro_dsn: str) -> None:
+    """West's weight compounds monthly in the seed, so its share late in the
+    data exceeds its share early in the data. Compare the first quarter of
+    2025 with the last quarter of the data.
+    """
+    with psycopg.connect(ro_dsn) as conn:
+        early = conn.execute(
+            """
+            SELECT AVG(CASE WHEN region_id = 4 THEN 1.0 ELSE 0.0 END)
+            FROM orders
+            WHERE order_date >= '2025-01-01' AND order_date < '2025-04-01'
+            """
+        ).fetchone()
+        late = conn.execute(
+            """
+            SELECT AVG(CASE WHEN region_id = 4 THEN 1.0 ELSE 0.0 END)
+            FROM orders
+            WHERE order_date >= '2026-04-01' AND order_date < '2026-07-01'
+            """
+        ).fetchone()
+
+    assert early is not None and late is not None
+    assert early[0] is not None and late[0] is not None
+    assert float(late[0]) > float(early[0]) + 0.05

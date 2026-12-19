@@ -6,7 +6,8 @@ SAMPLED = [("orders", "status"), ("payments", "method"), ("returns", "reason")]
 def test_introspect_finds_all_tables(db_dsn):
     schema = introspect(db_dsn)
     names = {t.name for t in schema.tables}
-    assert names == {
+    # Auth tables live in the same sample database in local/dev setups.
+    assert names - {"users", "refresh_tokens"} == {
         "regions",
         "categories",
         "suppliers",
