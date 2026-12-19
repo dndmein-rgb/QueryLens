@@ -29,16 +29,59 @@ services:
       retries: 20
 
   seed:
-    image: ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+    build:
+      context: ../..
+      dockerfile: Dockerfile
     depends_on:
       postgres:
         condition: service_healthy
-    working_dir: /app
-    volumes:
-      - ../../:/app
     environment:
       QUERYLENS_SAMPLE_DSN: postgresql://querylens:querylens@postgres:5432/sample_business
-    command: ["uv", "run", "python", "-m", "querylens.seed.generate"]
+    command: ["python", "-m", "querylens.seed.generate"]
+    restart: "no"
+
+  api:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      seed:
+        condition: service_completed_successfully
+    environment:
+      QUERYLENS_RO_DSN: postgresql://querylens_ro:querylens_ro@postgres:5432/sample_business
+      QUERYLENS_AUTH_DSN: postgresql://querylens:querylens@postgres:5432/sample_business
+      QUERYLENS_REDIS_URL: redis://redis:6379/0
+      QUERYLENS_JWT_SECRET: ${QUERYLENS_JWT_SECRET:?set QUERYLENS_JWT_SECRET}
+      QUERYLENS_ENCRYPTION_KEY: ${QUERYLENS_ENCRYPTION_KEY:?set QUERYLENS_ENCRYPTION_KEY}
+      QUERYLENS_CORS_ORIGINS: http://localhost:3000
+      QUERYLENS_COOKIE_SECURE: "0"
+      QUERYLENS_PROVIDER: ${QUERYLENS_PROVIDER:-groq}
+      QUERYLENS_MODEL: ${QUERYLENS_MODEL:-openai/gpt-oss-20b}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      QUERYLENS_LOG_LEVEL: INFO
+    ports:
+      - "8000:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).status == 200 else 1)"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  web:
+    build:
+      context: ../../apps/web
+      args:
+        NEXT_PUBLIC_API_URL: http://localhost:8000
+    depends_on:
+      api:
+        condition: service_healthy
+    ports:
+      - "3000:3000"
 
 volumes:
   sample_pgdata:

@@ -185,7 +185,8 @@ def test_refresh_rotates_the_cookie(client: TestClient) -> None:
     login = client.post("/auth/login", json={"email": "user@example.com", "password": PASSWORD})
     first = login.cookies.get("ql_refresh")
     assert first
-    response = client.post("/auth/refresh", cookies={"ql_refresh": first})
+    client.cookies.set("ql_refresh", first)
+    response = client.post("/auth/refresh")
     assert response.status_code == 200
     assert response.cookies.get("ql_refresh") != first
 
@@ -201,8 +202,11 @@ def test_reusing_a_refresh_token_is_refused(client: TestClient) -> None:
     first = login.cookies.get("ql_refresh")
     assert first is not None
 
-    client.post("/auth/refresh", cookies={"ql_refresh": first})
-    reused = client.post("/auth/refresh", cookies={"ql_refresh": first})
+    client.cookies.set("ql_refresh", first)
+    client.post("/auth/refresh")
+
+    client.cookies.set("ql_refresh", first)
+    reused = client.post("/auth/refresh")
 
     assert reused.status_code == 401
 

@@ -1,6 +1,7 @@
 """Summary grounding, source labels, and anchoring. Offline: no database is used."""
 
 import datetime as dt
+from collections.abc import Mapping
 from decimal import Decimal
 
 from querylens.analysis.anomaly import Anomaly
@@ -58,7 +59,12 @@ def _empty() -> ComparisonResult:
 
 
 class FailingLLM:
-    def complete(self, system: str, user: str) -> LLMResponse:
+    def complete(
+        self,
+        system: str,
+        user: str,
+        metadata: Mapping[str, str | int] | None = None,
+    ) -> LLMResponse:
         raise LLMError("provider down")
 
 

@@ -8,10 +8,13 @@ stays out of the prompt.
 from __future__ import annotations
 
 from collections.abc import Iterable
+from contextlib import AbstractContextManager
+from typing import Any
 
 import psycopg
 from psycopg import sql
 
+from querylens.safety.policy import DENIED_TABLES
 from querylens.schema.models import Column, ForeignKey, Schema, Table
 
 # Maximum distinct values we will show for a sampled column.
@@ -40,8 +43,6 @@ JOIN information_schema.key_column_usage kcu
 WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_schema = 'public'
 """
 
-# pg_catalog gives us the referenced side directly, which information_schema
-# makes awkward to join. conkey and confkey hold the column positions.
 FOREIGN_KEYS_SQL = """
 SELECT
     src.relname  AS table_name,
@@ -62,18 +63,43 @@ DISTINCT_COUNT_SQL = "SELECT count(DISTINCT {col}) FROM {tbl}"
 DISTINCT_VALUES_SQL = "SELECT DISTINCT {col}::text FROM {tbl} ORDER BY 1 LIMIT %s"
 
 
+class _Connector:
+    """Wraps either a direct connection or a pooled one behind one call."""
+
+    def __init__(self, dsn: str, pool_connection: Any | None) -> None:
+        self._dsn = dsn
+        self._pool_connection = pool_connection
+
+    def open(self) -> AbstractContextManager[psycopg.Connection[Any]]:
+        if self._pool_connection is not None:
+            return self._pool_connection(self._dsn)
+        return psycopg.connect(self._dsn)  # type: ignore[return-value]
+
+
 def introspect(
     dsn: str,
     sample_allowlist: Iterable[tuple[str, str]] = (),
+    pool_connection: Any | None = None,
 ) -> Schema:
     """Return the schema of the public namespace.
 
-    `sample_allowlist` is a set of (table, column) pairs that may be sampled.
+    Args:
+        dsn: Connection string for the target database.
+        sample_allowlist: (table, column) pairs that may be sampled.
+        pool_connection: A callable ``dsn -> context manager`` yielding a pooled
+            connection, typically ``PoolRegistry.connection``. When omitted, a
+            direct connection is opened.
+
+    Returns:
+        The introspected `Schema`.
     """
     allowlist = set(sample_allowlist)
+    connector = _Connector(dsn, pool_connection)
 
-    with psycopg.connect(dsn) as conn:
-        table_names = [r[0] for r in conn.execute(TABLES_SQL).fetchall()]
+    with connector.open() as conn:
+        table_names = [
+            r[0] for r in conn.execute(TABLES_SQL).fetchall() if r[0] not in DENIED_TABLES
+        ]
 
         pk_rows = conn.execute(PRIMARY_KEYS_SQL).fetchall()
         primary_keys = {(t, c) for t, c in pk_rows}
@@ -81,12 +107,14 @@ def introspect(
         fk_rows = conn.execute(FOREIGN_KEYS_SQL).fetchall()
         foreign_keys: dict[str, list[ForeignKey]] = {}
         for table, column, ref_table, ref_column in fk_rows:
+            if table in DENIED_TABLES or ref_table in DENIED_TABLES:
+                continue
             foreign_keys.setdefault(table, []).append(ForeignKey(column, ref_table, ref_column))
 
         columns_by_table: dict[str, list[Column]] = {}
         for table, column, data_type, is_nullable in conn.execute(COLUMNS_SQL).fetchall():
             samples: tuple[str, ...] = ()
-            if (table, column) in allowlist:
+            if table not in DENIED_TABLES and (table, column) in allowlist:
                 samples = _sample_values(conn, table, column)
             columns_by_table.setdefault(table, []).append(
                 Column(
@@ -109,7 +137,7 @@ def introspect(
     return Schema(tables=tables)
 
 
-def _sample_values(conn: psycopg.Connection, table: str, column: str) -> tuple[str, ...]:
+def _sample_values(conn: psycopg.Connection[Any], table: str, column: str) -> tuple[str, ...]:
     """Return distinct values only if the column is low-cardinality."""
     table_id = sql.Identifier(table)
     column_id = sql.Identifier(column)

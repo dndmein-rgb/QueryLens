@@ -150,10 +150,15 @@ def test_cte_references_do_not_count_as_tables() -> None:
 
 
 def test_policy_changes_the_outcome() -> None:
-    """Removing a table from the policy must reject a query that was accepted."""
-    strict = Policy(allowed_tables=frozenset({"regions"}))
+    """Adding a table to the denylist must reject a query that was accepted."""
+    strict = Policy(denied_tables=frozenset({"orders"}))
     with pytest.raises(ValidationError):
         validate("SELECT COUNT(*) FROM orders", strict)
+
+
+def test_unlisted_table_is_allowed_by_default() -> None:
+    """With a denylist, any table not denied is readable."""
+    assert validate("SELECT COUNT(*) FROM regions").tables == {"regions"}
 
 
 @pytest.mark.parametrize(
@@ -168,3 +173,23 @@ def test_clock_functions_are_refused(sql: str) -> None:
     """Relative dates must come from the reference date, so output is reproducible."""
     with pytest.raises(ValidationError):
         validate(sql)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT * FROM pg_authid",
+        "SELECT * FROM PG_AUTHID",
+        'SELECT * FROM "PG_Authid"',
+        "SELECT * FROM information_schema.tables",
+    ],
+)
+def test_system_catalog_names_are_denied_in_any_case(sql: str) -> None:
+    with pytest.raises(ValidationError) as info:
+        validate(sql)
+    assert info.value.rule is RuleCode.TABLE_NOT_ALLOWED
+
+
+def test_forward_cte_reference_is_a_real_table() -> None:
+    with pytest.raises(ValidationError):
+        validate("WITH a AS (SELECT * FROM b), b AS (SELECT 1 AS x) SELECT * FROM a")

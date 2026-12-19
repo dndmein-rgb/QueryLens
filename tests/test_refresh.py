@@ -1,4 +1,3 @@
-import os
 import uuid
 
 import psycopg
@@ -10,13 +9,9 @@ from querylens.auth.users import create_user
 
 
 @pytest.fixture
-def conn():
-    dsn = os.environ.get("QUERYLENS_AUTH_DSN")
-    if not dsn:
-        pytest.skip("QUERYLENS_AUTH_DSN not set")
-    with psycopg.connect(dsn) as c:
+def conn(auth_dsn):
+    with psycopg.connect(auth_dsn) as c:
         yield c
-        # Roll back so no test leaves users or tokens behind.
         c.rollback()
 
 

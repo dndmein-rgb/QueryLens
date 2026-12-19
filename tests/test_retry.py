@@ -1,6 +1,7 @@
 """Correction-loop tests. These run offline: the LLM is scripted, the schema is stubbed."""
 
 import json
+from collections.abc import Mapping
 from datetime import date
 
 from querylens.app import make_graph
@@ -57,7 +58,12 @@ def test_token_budget_stops_the_loop() -> None:
         def __init__(self) -> None:
             self.calls = 0
 
-        def complete(self, system: str, user: str) -> LLMResponse:
+        def complete(
+            self,
+            system: str,
+            user: str,
+            metadata: Mapping[str, str | int] | None = None,
+        ) -> LLMResponse:
             self.calls += 1
             return LLMResponse(text="bad", input_tokens=500, output_tokens=500)
 

@@ -19,7 +19,9 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_groq import ChatGroq
 from pydantic import SecretStr
 
-#: The providers this project supports. A `Literal` makes an unknown provider a type error.
+from querylens.observability import tracer
+
+#: The providers this project supports.
 Provider = Literal["groq", "gemini"]
 
 PROVIDER_KEY_ENV: dict[Provider, str] = {
@@ -28,7 +30,6 @@ PROVIDER_KEY_ENV: dict[Provider, str] = {
 }
 
 #: Retries on rate limits and transient 5xx errors, with exponential backoff.
-#: Free tiers hit 429s often, so this matters more here than on paid plans.
 MAX_RETRIES = 6
 
 
@@ -54,12 +55,19 @@ class LLMResponse:
 class LLM(Protocol):
     """The interface the pipeline depends on."""
 
-    def complete(self, system: str, user: str) -> LLMResponse:
+    def complete(
+        self,
+        system: str,
+        user: str,
+        metadata: Mapping[str, str | int] | None = None,
+    ) -> LLMResponse:
         """Send a system and user prompt and return the model's reply.
 
         Args:
             system: Instructions that stay constant across questions.
             user: The per-question content.
+            metadata: Labels attached to the trace and span, such as the prompt
+                version and attempt number. Optional.
 
         Returns:
             The reply and its token usage.
@@ -68,20 +76,7 @@ class LLM(Protocol):
 
 
 def _text_of(content: str | Sequence[str | Mapping[str, object]]) -> str:
-    """Extract the text from a LangChain message's content.
-
-    Some providers return a plain string, and others return a list of content
-    parts. Both forms are handled, so a provider change cannot break parsing.
-
-    Args:
-        content: The `content` field of a LangChain reply.
-
-    Returns:
-        The concatenated text.
-
-    Raises:
-        LLMError: If the reply contains no text.
-    """
+    """Extract the text from a LangChain message's content."""
     if isinstance(content, str):
         return content
 
@@ -101,50 +96,50 @@ class LangChainLLM:
     """Adapts a LangChain chat model to the `LLM` protocol.
 
     Args:
-        chat_model: A configured chat model, such as `ChatGroq` or `ChatGoogleGenerativeAI`.
+        chat_model: A configured chat model.
+        model_name: Recorded on spans and traces. Not sent to the provider.
     """
 
-    def __init__(self, chat_model: BaseChatModel) -> None:
+    def __init__(self, chat_model: BaseChatModel, model_name: str = "unknown") -> None:
         self._chat = chat_model
+        self._model_name = model_name
 
-    def complete(self, system: str, user: str) -> LLMResponse:
-        """Invoke the chat model and map its reply to `LLMResponse`.
+    def complete(
+        self,
+        system: str,
+        user: str,
+        metadata: Mapping[str, str | int] | None = None,
+    ) -> LLMResponse:
+        """Invoke the chat model, traced with a span and LangSmith metadata."""
+        labels: dict[str, str | int] = dict(metadata or {})
+        labels.setdefault("model", self._model_name)
 
-        Args:
-            system: The system prompt.
-            user: The user message.
+        with tracer().start_as_current_span("llm.complete") as span:
+            for key, value in labels.items():
+                span.set_attribute(f"llm.{key}", value)
 
-        Returns:
-            The reply text and token counts. Counts are zero when the provider
-            does not report usage.
+            reply = self._chat.invoke(
+                [SystemMessage(content=system), HumanMessage(content=user)],
+                config={
+                    "metadata": labels,
+                    "tags": [str(labels.get("stage", "llm"))],
+                },
+            )
+            usage = reply.usage_metadata
+            input_tokens = usage["input_tokens"] if usage else 0
+            output_tokens = usage["output_tokens"] if usage else 0
+            span.set_attribute("llm.input_tokens", input_tokens)
+            span.set_attribute("llm.output_tokens", output_tokens)
 
-        Raises:
-            LLMError: If the reply has no text content.
-        """
-        reply = self._chat.invoke([SystemMessage(content=system), HumanMessage(content=user)])
-        usage = reply.usage_metadata
-        return LLMResponse(
-            text=_text_of(reply.content),
-            input_tokens=usage["input_tokens"] if usage else 0,
-            output_tokens=usage["output_tokens"] if usage else 0,
-        )
+            return LLMResponse(
+                text=_text_of(reply.content),
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+            )
 
 
 def _require_env(name: str) -> str:
-    """Return an environment variable's value, or fail with its name.
-
-    Failing at construction, with the variable name, is clearer than a
-    provider's authentication error on the first request.
-
-    Args:
-        name: The environment variable to read.
-
-    Returns:
-        The non-empty value.
-
-    Raises:
-        LLMError: If the variable is unset or empty.
-    """
+    """Return an environment variable's value, or fail with its name."""
     value = os.environ.get(name, "")
     if not value:
         raise LLMError(f"{name} is not set")
@@ -157,24 +152,7 @@ def build_llm(
     max_tokens: int = 1024,
     json_mode: bool = True,
 ) -> LangChainLLM:
-    """Create the configured chat model and wrap it for the pipeline.
-
-    JSON output is requested at the provider level only when ``json_mode`` is
-    true. Use ``json_mode=False`` for prose replies, such as analysis summaries.
-    Providers reject JSON mode unless the prompt itself mentions JSON.
-
-    Args:
-        provider: ``"groq"`` or ``"gemini"``.
-        model: The provider's model identifier.
-        max_tokens: Upper bound on reply length.
-        json_mode: Whether to request a JSON object as the reply format.
-
-    Returns:
-        A `LangChainLLM` wrapping the chat model.
-
-    Raises:
-        LLMError: If the provider's API key variable is not set.
-    """
+    """Create the configured chat model and wrap it for the pipeline."""
     key_env = PROVIDER_KEY_ENV[provider]
     api_key = SecretStr(_require_env(key_env))
 
@@ -200,27 +178,30 @@ def build_llm(
             max_retries=MAX_RETRIES,
             response_mime_type="application/json" if json_mode else "text/plain",
         )
-    return LangChainLLM(chat)
+    return LangChainLLM(chat, model_name=f"{provider}/{model}")
 
 
 @dataclass
 class ScriptedLLM:
     """A test double that returns canned responses in order.
 
-    Replies are returned in order. When only one reply is left, it repeats,
-    which matches a model that keeps making the same mistake. An empty script
-    returns ``"{}"``. Every call is recorded in `calls`.
-
-    Args:
-        responses: Reply texts, consumed in order.
+    When only one reply is left it repeats. An empty script returns ``"{}"``.
+    Every call, including its metadata, is recorded in `calls`.
     """
 
     responses: list[str]
     calls: list[tuple[str, str]] = field(default_factory=list)
+    metadata: list[Mapping[str, str | int] | None] = field(default_factory=list)
 
-    def complete(self, system: str, user: str) -> LLMResponse:
+    def complete(
+        self,
+        system: str,
+        user: str,
+        metadata: Mapping[str, str | int] | None = None,
+    ) -> LLMResponse:
         """Record the call and return the next scripted reply."""
         self.calls.append((system, user))
+        self.metadata.append(metadata)
         if len(self.responses) > 1:
             text = self.responses.pop(0)
         elif self.responses:

@@ -7,8 +7,9 @@ import io
 from collections.abc import Iterator, Sequence
 
 from querylens.safety.errors import ExecutionError, ValidationError
-from querylens.safety.executor import connect_readonly
+from querylens.safety.executor import _checkout
 from querylens.safety.policy import Policy
+from querylens.safety.pools import PoolRegistry
 from querylens.safety.validator import validate
 
 #: Written after the data rows when the result hit the row limit.
@@ -26,20 +27,23 @@ def _csv_line(values: Sequence[object]) -> str:
     return buffer.getvalue()
 
 
-def stream_csv(dsn: str, sql_text: str, policy: Policy | None = None) -> Iterator[str]:
+def stream_csv(
+    dsn: str,
+    sql_text: str,
+    policy: Policy | None = None,
+    registry: PoolRegistry | None = None,
+) -> Iterator[str]:
     """Yield the result as CSV text, one chunk per line.
 
     Validation happens before the first byte is produced, so a rejected query
     raises instead of sending a partial file.
 
-    The query is wrapped with a limit of ``row_limit + 1``. Reading that many
-    rows tells us exactly whether the result was truncated, without a second
-    cursor read.
-
     Args:
         dsn: Read-only connection string.
         sql_text: The model-generated or user-provided SQL.
         policy: Limits to apply. Defaults to `Policy()`.
+        registry: Pool registry. Uses the process default, then a direct
+            connection, when None.
 
     Yields:
         CSV lines, with a truncation marker appended when the limit was hit.
@@ -55,7 +59,7 @@ def stream_csv(dsn: str, sql_text: str, policy: Policy | None = None) -> Iterato
 
     wrapped = f"SELECT * FROM ({validated.sql}) AS q LIMIT {policy.row_limit + 1}"
     try:
-        with connect_readonly(dsn, policy) as conn, conn.cursor() as cur:
+        with _checkout(dsn, policy, registry) as conn, conn.cursor() as cur:
             cur.execute(wrapped)  # type: ignore[arg-type]
             header = [col.name for col in cur.description or ()]
             yield _csv_line(header)

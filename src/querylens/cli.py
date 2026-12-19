@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import sys
 from collections.abc import Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,35 @@ from querylens.llm import LLMError, build_llm
 from querylens.pipeline.graph import Answer, answer
 
 MAX_PRINTED_ROWS = 20
+
+
+def _audit(last: int) -> int:
+    """Print recent audit rows. Needs the auth database and the audit table."""
+    from querylens.audit import recent_audit
+    from querylens.config import load_settings as _settings
+    from querylens.observability import configure_logging
+
+    configure_logging()
+    settings = _settings()
+    if not settings.auth_dsn:
+        print("QUERYLENS_AUTH_DSN is not set", file=sys.stderr)
+        return 1
+
+    import psycopg
+
+    @contextmanager
+    def connect():
+        with psycopg.connect(settings.auth_dsn) as conn:
+            yield conn
+
+    for row in recent_audit(connect, limit=last):
+        question = (row["question"] or "")[:60]
+        print(
+            f"{row['created_at']:%Y-%m-%d %H:%M:%S} "
+            f"{row['outcome']:<9} rows={row['row_count']} "
+            f"tokens={row['tokens']} {row['latency_ms']} ms  {question}"
+        )
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -45,6 +75,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     evaluate = sub.add_parser("eval", help="run the gold-set evaluation")
     evaluate.add_argument("--gold", type=Path, default=Path("evals/gold/phase1.jsonl"))
+    evaluate.add_argument("--gate", action="store_true", help="fail on accuracy regression")
+    evaluate.add_argument("--promote", action="store_true", help="make this run the baseline")
+    evaluate.add_argument("--margin", type=float, default=0.02, help="allowed accuracy drop")
+
+    audit_cmd = sub.add_parser("audit", help="show recent audited questions")
+    audit_cmd.add_argument("--last", type=int, default=20, help="rows to show (1-500)")
 
     args = parser.parse_args(argv)
 
@@ -54,7 +90,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _ask(settings, args.question, args.db)
         if args.command == "chat":
             return _chat(settings, args.db, args.session)
-        return _eval(settings, args.gold)
+        if args.command == "audit":
+            return _audit(args.last)
+        return _eval(settings, args.gold, args.gate, args.promote, args.margin)
     except (LLMError, ValueError) as exc:
         # Configuration problems get a one-line message, not a traceback.
         print(f"configuration error: {exc}", file=sys.stderr)
@@ -117,20 +155,24 @@ def _run_conversations(settings: Settings) -> dict[str, Any]:
     return summarize([run_conversation(settings, llm, c) for c in cases])
 
 
-def _eval(settings: Settings, gold: Path) -> int:
-    """Run the evaluation harness and print the headline metrics.
+def _eval(
+    settings: Settings,
+    gold: Path,
+    gate: bool,
+    promote: bool,
+    margin: float,
+) -> int:
+    """Run the evaluation, print the headline metrics, then gate or promote."""
+    import shutil
 
-    Imported lazily so that ``ask`` does not load the evaluation code.
-
-    Args:
-        settings: Runtime settings.
-        gold: Path to the JSONL gold file.
-
-    Returns:
-        0 when the run completes. Accuracy gating comes in Phase 4.
-    """
+    from querylens.evals.gate import (
+        DEFAULT_MARGIN,
+        GateError,
+        baseline_path,
+        run_gate,
+    )
     from querylens.evals.gold import load_gold
-    from querylens.evals.runner import run_eval
+    from querylens.evals.runner import RUNS_DIR, run_eval
 
     cases = load_gold(gold)
     llm = build_llm(settings.provider, settings.model)
@@ -150,6 +192,23 @@ def _eval(settings: Settings, gold: Path) -> int:
         f"{conversations['conversations']} passed"
     )
     print(f"consistency rate:    {conversations['consistency_rate']}")
+
+    saved = max(RUNS_DIR.glob("*.json"), key=lambda p: p.stat().st_mtime)
+
+    if promote:
+        shutil.copyfile(saved, baseline_path(RUNS_DIR))
+        print(f"promoted {saved.name} to baseline")
+        return 0
+
+    if gate:
+        try:
+            result = run_gate(RUNS_DIR, saved, margin or DEFAULT_MARGIN)
+        except GateError as exc:
+            print(f"gate error: {exc}", file=sys.stderr)
+            return 1
+        print(result.message())
+        return 0 if result.passed else 1
+
     return 0
 
 

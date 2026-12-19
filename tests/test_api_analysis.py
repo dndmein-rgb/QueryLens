@@ -36,7 +36,7 @@ def _client() -> TestClient:
 
 
 def test_comparison_question_is_answered_by_analysis(monkeypatch) -> None:
-    def fake_run(intent, dsn, cfg, llm, today, schema=None):
+    def fake_run(intent, dsn, cfg, llm, today, schema=None, registry=None):
         return AnalysisReport(
             kind="compare",
             summary="Summary text.",

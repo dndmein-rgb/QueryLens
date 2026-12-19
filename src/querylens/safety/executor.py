@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -21,6 +23,7 @@ from psycopg import sql
 
 from querylens.safety.errors import CostRejected, ExecutionError
 from querylens.safety.policy import Policy
+from querylens.safety.pools import PoolRegistry, default_registry
 from querylens.safety.validator import ValidatedQuery
 
 
@@ -44,18 +47,9 @@ class QueryResult:
 
 
 def connect_readonly(dsn: str, policy: Policy | None = None) -> psycopg.Connection[Any]:
-    """Open a connection whose session refuses writes and enforces timeouts.
+    """Open a direct connection whose session refuses writes and enforces timeouts.
 
-    The `options` string sets session-level settings at connect time, so no
-    statement in the session can clear them. A timeout raises a clean error
-    instead of hanging the connection.
-
-    Args:
-        dsn: A libpq connection string for the read-only role.
-        policy: Supplies the timeouts. Defaults to `Policy()`.
-
-    Returns:
-        An open connection. Use it as a context manager.
+    Used by the CLI, evals, and any caller without a pool registry.
     """
     policy = policy or Policy()
     options = (
@@ -66,20 +60,24 @@ def connect_readonly(dsn: str, policy: Policy | None = None) -> psycopg.Connecti
     return psycopg.connect(dsn, options=options, connect_timeout=5)
 
 
+@contextmanager
+def _checkout(
+    dsn: str,
+    policy: Policy,
+    registry: PoolRegistry | None,
+) -> Iterator[psycopg.Connection[Any]]:
+    """Yield a read-only connection from the pool when one is available, else a direct one."""
+    active = registry or default_registry()
+    if active is not None:
+        with active.connection(dsn) as conn:
+            yield conn
+    else:
+        with connect_readonly(dsn, policy) as conn:
+            yield conn
+
+
 def _wrap(query: ValidatedQuery, policy: Policy) -> sql.Composed:
-    """Wrap the query so the database returns at most `row_limit + 1` rows.
-
-    The extra row tells us the result was truncated without fetching everything.
-    The limit is passed as `sql.Literal`, so it is a bound value, not text
-    spliced into the query.
-
-    Args:
-        query: A validated query. Its SQL has no trailing semicolon.
-        policy: Supplies `row_limit`.
-
-    Returns:
-        The composed statement to execute.
-    """
+    """Wrap the query so the database returns at most `row_limit + 1` rows."""
     return sql.SQL("SELECT * FROM ({}) AS q LIMIT {}").format(
         sql.SQL(query.sql),
         sql.Literal(policy.row_limit + 1),
@@ -87,21 +85,7 @@ def _wrap(query: ValidatedQuery, policy: Policy) -> sql.Composed:
 
 
 def _total_cost_from_plan(raw: object) -> float:
-    """Extract the top-level total cost from an `EXPLAIN (FORMAT JSON)` result.
-
-    The driver may return the JSON already parsed or as a string, depending on
-    configuration. Each level is checked with `isinstance`, so the shape is
-    verified at runtime, and the type checker can follow every step.
-
-    Args:
-        raw: The first column of the single `EXPLAIN` row.
-
-    Returns:
-        The total cost of the top plan node.
-
-    Raises:
-        ExecutionError: If the plan does not have the expected shape.
-    """
+    """Extract the top-level total cost from an `EXPLAIN (FORMAT JSON)` result."""
     plan: object = json.loads(raw) if isinstance(raw, str) else raw
     if not isinstance(plan, list) or not plan:
         raise ExecutionError("database", "unexpected EXPLAIN output: not a non-empty list")
@@ -118,20 +102,7 @@ def _total_cost_from_plan(raw: object) -> float:
 
 
 def estimate_cost(conn: psycopg.Connection[Any], statement: sql.Composable) -> float:
-    """Ask the planner for the total cost of a statement without running it.
-
-    `EXPLAIN` without `ANALYZE` only plans, so the statement is not executed.
-
-    Args:
-        conn: An open read-only connection.
-        statement: The composed statement to estimate.
-
-    Returns:
-        The planner's total cost for the top plan node.
-
-    Raises:
-        ExecutionError: If the planner returns no row or an unexpected shape.
-    """
+    """Ask the planner for the total cost of a statement without running it."""
     explain = sql.SQL("EXPLAIN (FORMAT JSON) {}").format(statement)
     row = conn.execute(explain).fetchone()
     if row is None:
@@ -139,16 +110,20 @@ def estimate_cost(conn: psycopg.Connection[Any], statement: sql.Composable) -> f
     return _total_cost_from_plan(row[0])
 
 
-def run_query(dsn: str, query: ValidatedQuery, policy: Policy | None = None) -> QueryResult:
+def run_query(
+    dsn: str,
+    query: ValidatedQuery,
+    policy: Policy | None = None,
+    registry: PoolRegistry | None = None,
+) -> QueryResult:
     """Execute a validated query under the policy's limits.
-
-    Order of operations: wrap with the row limit, estimate the cost, reject if
-    the cost is too high, then execute and fetch.
 
     Args:
         dsn: A libpq connection string for the read-only role.
         query: A query that has passed `validate`.
         policy: The limits to apply. Defaults to `Policy()`.
+        registry: Pool registry to use. Defaults to the process-wide registry
+            when one is set, otherwise a direct connection is opened.
 
     Returns:
         A `QueryResult` with rows, columns, truncation, and timing.
@@ -156,13 +131,13 @@ def run_query(dsn: str, query: ValidatedQuery, policy: Policy | None = None) -> 
     Raises:
         CostRejected: If the estimated cost exceeds `max_total_cost`.
         ExecutionError: With `category` set to ``timeout``, ``permission``,
-            ``syntax``, or ``database``, depending on the database error.
+            ``syntax``, ``database``, depending on the database error.
     """
     policy = policy or Policy()
     statement = _wrap(query, policy)
 
     try:
-        with connect_readonly(dsn, policy) as conn:
+        with _checkout(dsn, policy, registry) as conn:
             cost = estimate_cost(conn, statement)
             if cost > policy.max_total_cost:
                 raise CostRejected(cost, policy.max_total_cost)
@@ -172,6 +147,8 @@ def run_query(dsn: str, query: ValidatedQuery, policy: Policy | None = None) -> 
             columns = tuple(col.name for col in cursor.description or ())
             fetched = cursor.fetchall()
             elapsed_ms = (time.perf_counter() - started) * 1000
+    except ExecutionError:
+        raise
     except pg_errors.QueryCanceled as exc:
         raise ExecutionError("timeout", str(exc)) from exc
     except pg_errors.InsufficientPrivilege as exc:

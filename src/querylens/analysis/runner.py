@@ -16,6 +16,7 @@ from querylens.analysis.periods import PeriodKind, resolve_periods
 from querylens.analysis.templates import DIMENSIONS, build_breakdown_sql, build_total_sql
 from querylens.config import Settings
 from querylens.safety.executor import run_query
+from querylens.safety.pools import PoolRegistry
 from querylens.safety.validator import validate
 
 Metric = Literal["revenue"]
@@ -35,7 +36,7 @@ class ComparisonResult:
         pct_change: Percentage change of the total, or None when the base is zero.
         dimension: The dimension the breakdown used.
         contributions: Segments ranked by their size of change.
-        numbers: Every figure the summary may quote, as strings, for grounding.
+        numbers: Every figure the summary may quote, for grounding.
     """
 
     period_kind: PeriodKind
@@ -63,6 +64,7 @@ def compare_periods(
     dimension: str,
     reference: dt.date,
     offset: int = 0,
+    registry: PoolRegistry | None = None,
 ) -> ComparisonResult:
     """Compare the current period with the previous one, broken down by a dimension.
 
@@ -72,8 +74,8 @@ def compare_periods(
         period_kind: The unit of comparison.
         dimension: A key from `DIMENSIONS`.
         reference: The reference date, normally the question's "today".
-        offset: Periods back from the reference. 0 compares the current period
-            with the one before it.
+        offset: Periods back from the reference.
+        registry: Pool registry for execution. Direct connections when None.
 
     Returns:
         A `ComparisonResult`.
@@ -88,9 +90,17 @@ def compare_periods(
 
     current, previous = resolve_periods(period_kind, reference, offset)
 
-    total_now = run_query(dsn, validate(build_total_sql(current), settings.policy), settings.policy)
+    total_now = run_query(
+        dsn,
+        validate(build_total_sql(current), settings.policy),
+        settings.policy,
+        registry=registry,
+    )
     total_before = run_query(
-        dsn, validate(build_total_sql(previous), settings.policy), settings.policy
+        dsn,
+        validate(build_total_sql(previous), settings.policy),
+        settings.policy,
+        registry=registry,
     )
     current_total = Decimal(str(total_now.rows[0][0]))
     previous_total = Decimal(str(total_before.rows[0][0]))
@@ -99,6 +109,7 @@ def compare_periods(
         dsn,
         validate(build_breakdown_sql(dimension, current, previous), settings.policy),
         settings.policy,
+        registry=registry,
     )
     rows = [(str(seg), str(per), Decimal(str(rev))) for seg, per, rev in breakdown.rows]
     total_delta, contributions = rank_contributions(rows, current.label, previous.label)

@@ -29,8 +29,116 @@ jobs:
       - run: uv run ruff check .
       - run: uv run ruff format --check .
       - name: Apply schema
-        run: PGPASSWORD=querylens psql -h localhost -p 5433 -U querylens -d sample_business -f infra/docker/init/01_schema.sql
-      - name: Apply read-only role
-        run: PGPASSWORD=querylens psql -h localhost -p 5433 -U querylens -d sample_business -f infra/docker/init/02_readonly_role.sql
+        env:
+          PGPASSWORD: querylens
+        run: |
+          for f in infra/docker/init/01_schema.sql \
+                    infra/docker/init```yaml
+                    name: ci
+                    
+                    on: [push, pull_request]
+                    
+                    jobs:
+                      test:
+                        runs-on: ubuntu-latest
+                        services:
+                          postgres:
+                            image: postgres:16
+                            env:
+                              POSTGRES_USER: querylens
+                              POSTGRES_PASSWORD: querylens
+                              POSTGRES_DB: sample_business
+                            ports:
+                              - 5433:5432
+                            options: >-
+                              --health-cmd "pg_isready -U querylens -d sample_business"
+                              --health-interval 2s
+                              --health-timeout 3s
+                              --health-retries 20
+                    
+                        env:
+                          QUERYLENS_SAMPLE_DSN: postgresql://querylens:querylens@localhost:5433/sample_business
+                          QUERYLENS_RO_DSN: postgresql://querylens_ro:querylens_ro@localhost:5433/sample_business
+                    
+                        steps:
+                          - uses: actions/checkout@v4
+                          - uses: astral-sh/setup-uv@v5
+                          - run: uv sync
+                          - run: uv run ruff check .
+                          - run: uv run ruff format --check .
+                    
+                          - name: Apply schema
+                            env:
+                              PGPASSWORD: querylens
+                            run: |
+                              for f in infra/docker/init/01_schema.sql \
+                                        infra/docker/init/02_readonly_role.sql \
+                                        infra/docker/init/03_auth.sql \
+                                        infra/docker/init/04_databases.sql \
+                                        infra/docker/init/05_audit.sql; do
+                                psql -v ON_ERROR_STOP=1 -h localhost -p 5433 -U querylens -d sample_business -f "$f"
+                              done
+                    
+                          - run: uv run pyright
+                    
+                          - name: Test
+                            env:
+                              QUERYLENS_AUTH_DSN: postgresql://querylens:querylens@localhost:5433/sample_business
+                              QUERYLENS_REQUIRE_DB_TESTS: "1"
+                            run: uv run pytest
+                    
+                      accuracy-gate:
+                        needs: test
+                        if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+                        runs-on: ubuntu-latest
+                    
+                        services:
+                          postgres:
+                            image: postgres:16
+                            env:
+                              POSTGRES_USER: querylens
+                              POSTGRES_PASSWORD: querylens
+                              POSTGRES_DB: sample_business
+                            ports:
+                              - 5433:5432
+                            options: >-
+                              --health-cmd "pg_isready -U querylens -d sample_business"
+                              --health-interval 2s
+                              --health-timeout 3s
+                              --health-retries 20
+                    
+                        env:
+                          QUERYLENS_SAMPLE_DSN: postgresql://querylens:querylens@localhost:5433/sample_business
+                          QUERYLENS_RO_DSN: postgresql://querylens_ro:querylens_ro@localhost:5433/sample_business
+                          QUERYLENS_PROVIDER: groq
+                          QUERYLENS_EVAL_DELAY_S: "2"
+                          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+                    
+                        steps:
+                          - uses: actions/checkout@v4
+                          - uses: astral-sh/setup-uv@v5
+                          - run: uv sync
+                    
+                          - name: Apply schema and seed
+                            env:
+                              PGPASSWORD: querylens
+                            run: |
+                              for f in infra/docker/init/0*.sql; do
+                                psql -v ON_ERROR_STOP=1 -h localhost -p 5433 -U querylens -d sample_business -f "$f"
+                              done
+                              uv run python -m querylens.seed.generate --dsn "$QUERYLENS_SAMPLE_DSN"
+                    
+                          - name: Accuracy gate
+                            run: uv run querylens eval --gate
+                    ```/02_readonly_role.sql \
+                    infra/docker/init/03_auth.sql \
+                    infra/docker/init/04_databases.sql \
+                    infra/docker/init/05_audit.sql; do
+            psql -v ON_ERROR_STOP=1 -h localhost -p 5433 -U querylens -d sample_business -f "$f"
+          done
       - run: uv run pyright
-      - run: uv run pytest
+      - name: Test
+        env:
+          QUERYLENS_AUTH_DSN: postgresql://querylens:querylens@localhost:5433/sample_business
+          QUERYLENS_REQUIRE_DB_TESTS: "1"
+        run: uv run pytest

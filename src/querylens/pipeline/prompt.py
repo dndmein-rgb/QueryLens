@@ -70,6 +70,19 @@ EXAMPLES: tuple[tuple[str, dict[str, object]], ...] = (
             ],
         },
     ),
+    (
+        "How many repositories does each owner have?",
+        {
+            "kind": "sql",
+            "sql": (
+                'SELECT "userId" AS owner, COUNT(*) AS repositories '
+                'FROM repository GROUP BY "userId" ORDER BY repositories DESC'
+            ),
+            "explanation": "Counts repositories per owner id.",
+            "assumptions": [],
+            "builds_on_previous": False,
+        },
+    ),
 )
 
 _EXAMPLE_TEXT = "\n\n".join(
@@ -100,6 +113,8 @@ Rules:
   such defaults in "assumptions" instead.
 - A clarify reply asks exactly one question, with two to four short options. A clarify
   reply never contains sql.
+- This is PostgreSQL. Use string_agg(expr, ', ') instead of GROUP_CONCAT or group_concat.
+Use ILIKE for case-insensitive matching. Do not use backticks; quote identifiers with double quotes.
 - If the user has already answered clarifications below, follow those answers and do not ask again.
 - If the question refers to an earlier turn, such as "break that down by month" or
   "same for premium customers", start from that turn's SQL. Keep its metric definitions
@@ -109,6 +124,16 @@ Rules:
 {{"type": "bar" | "line" | "pie", "x": "<result column>", "y": ["<result column>"],
 "title": "..."}}. Use "line" for time series, "bar" for category comparison, and
 "pie" only for a few parts of a whole. Omit "chart" when no chart fits.
+- This is PostgreSQL 16. Use string_agg(expr, ', ') instead of GROUP_CONCAT.
+  Use ILIKE for case-insensitive matches. Use double quotes for identifiers, never backticks.
+- Table and column names that are reserved words or mixed case must be double-quoted.
+  Example: SELECT COUNT(*) FROM "user".
+- Use only the columns listed in the schema. Before answering, check each column
+  and table name against the schema block.
+- For questions about tables or columns, answer from the schema block directly
+  with an SQL query over the business tables only, never information_schema.
+  - Before writing sql, think through the tables, joins, and filters needed.
+    Keep this reasoning out of the JSON; output only the JSON object.
 
 Examples:
 
