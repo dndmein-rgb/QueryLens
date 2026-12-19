@@ -1,12 +1,13 @@
 """The LangGraph workflow: load schema, generate, validate, execute, format.
 
-Phase 2 M6 adds a terminal branch. Generation may return a clarifying question
-instead of SQL. That branch routes straight to format, so validate and execute
-are never reached and an answer can never contain both a question and results.
+A clarification reply routes straight to format, so validate and execute are
+never reached and an answer can never contain both a question and results.
+Each stage emits a structured log event and a span, both carrying the request id.
 """
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date
@@ -17,7 +18,13 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
 from querylens.llm import LLM
-from querylens.observability import PROMPT_VERSION, tracer
+from querylens.observability import (
+    NO_REQUEST,
+    PROMPT_VERSION,
+    current_request_id,
+    log_event,
+    tracer,
+)
 from querylens.pipeline.chart_step import chart_for
 from querylens.pipeline.explain import Explanation, JoinCheck, build_explanation
 from querylens.pipeline.feedback import correction_message
@@ -31,6 +38,8 @@ from querylens.safety.policy import Policy
 from querylens.safety.validator import ValidatedQuery
 from querylens.safety.validator import validate as validate_sql
 from querylens.schema.models import Schema
+
+log = logging.getLogger("querylens.pipeline")
 
 
 class PipelineState(TypedDict, total=False):
@@ -130,6 +139,14 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
         try:
             schema_text = deps.load_schema()
         except Exception as exc:
+            log_event(
+                log,
+                "schema load failed",
+                stage="load_schema",
+                level=logging.ERROR,
+                outcome="failed",
+                error_category="database",
+            )
             return {
                 "error": f"Failed to load database schema: {exc}",
                 "error_category": "database",
@@ -140,6 +157,9 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
                 structure = deps.load_structure()
             except Exception:
                 # A structure failure must not fail the question. Joins will be uncertain.
+                log.warning(
+                    "structure load failed; joins will be uncertain", extra={"stage": "load_schema"}
+                )
                 structure = None
         return {
             "schema_text": schema_text,
@@ -168,6 +188,7 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
             )
 
         tokens = 0
+        request_id = current_request_id() or NO_REQUEST
         try:
             user = build_user_prompt(
                 question,
@@ -179,6 +200,7 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
             )
             with tracer().start_as_current_span("pipeline.generate") as span:
                 span.set_attribute("attempt", attempt)
+                span.set_attribute("prompt.version", PROMPT_VERSION)
                 response = deps.llm.complete(
                     SYSTEM_PROMPT,
                     user,
@@ -186,19 +208,46 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
                         "prompt_version": PROMPT_VERSION,
                         "attempt": attempt,
                         "stage": "generate",
+                        "request_id": request_id,
                     },
                 )
             tokens = response.input_tokens + response.output_tokens
             reply = parse_reply(response.text)
         except GenerationError as exc:
+            log_event(
+                log,
+                "model reply unusable",
+                stage="generate",
+                level=logging.WARNING,
+                attempt=attempt,
+                outcome="unparseable",
+                tokens=tokens,
+            )
             return _failed_attempt(state, attempt, "generation", str(exc), None, tokens)
         except Exception as exc:
+            log_event(
+                log,
+                "model call failed",
+                stage="generate",
+                level=logging.ERROR,
+                attempt=attempt,
+                outcome="failed",
+                category=type(exc).__name__,
+            )
             return _failed_attempt(
                 state, attempt, "generation", f"LLM generation failed: {exc}", None, tokens
             )
 
         spent = state.get("tokens", 0) + tokens
         if isinstance(reply, Clarification):
+            log_event(
+                log,
+                "model asked a clarifying question",
+                stage="generate",
+                attempt=attempt,
+                outcome="clarify",
+                tokens=tokens,
+            )
             return {
                 "clarification": reply,
                 "attempts": attempt,
@@ -207,6 +256,16 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
                 "error_category": None,
                 "failed_sql": None,
             }
+
+        log_event(
+            log,
+            "model produced sql",
+            stage="generate",
+            attempt=attempt,
+            outcome="sql",
+            tokens=tokens,
+            sql=reply.sql,
+        )
         return {
             "generated": reply,
             "attempts": attempt,
@@ -224,10 +283,29 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
             try:
                 validated = validate_sql(generated.sql, deps.policy)
             except ValidationError as exc:
+                span.set_attribute("validation.outcome", "rejected")
                 span.set_attribute("validation.rule", exc.rule.value)
+                log_event(
+                    log,
+                    "validation rejected",
+                    stage="validate",
+                    level=logging.WARNING,
+                    outcome="rejected",
+                    rule=exc.rule.value,
+                    sql=generated.sql,
+                )
                 return _failed_attempt(
                     state, state.get("attempts", 1), "validation", exc.message, generated.sql, 0
                 )
+            span.set_attribute("validation.outcome", "accepted")
+            span.set_attribute("validation.tables", ",".join(sorted(validated.tables)))
+        log_event(
+            log,
+            "validation accepted",
+            stage="validate",
+            outcome="accepted",
+            tables=sorted(validated.tables),
+        )
         return {"validated": validated, "error": None, "error_category": None}
 
     def execute(state: PipelineState) -> dict[str, Any]:
@@ -239,7 +317,16 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
             try:
                 result = run_query(deps.dsn, validated, deps.policy, registry=deps.registry)
             except ExecutionError as exc:
-                span.set_attribute("error.category", exc.category)
+                span.set_attribute("execution.outcome", exc.category)
+                log_event(
+                    log,
+                    "query failed",
+                    stage="execute",
+                    level=logging.WARNING,
+                    outcome="failed",
+                    category=exc.category,
+                    sql=generated.sql if generated else None,
+                )
                 return _failed_attempt(
                     state,
                     state.get("attempts", 1),
@@ -248,6 +335,20 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
                     generated.sql if generated else None,
                     0,
                 )
+            span.set_attribute("execution.outcome", "ok")
+            span.set_attribute("db.rows", len(result.rows))
+            span.set_attribute("db.elapsed_ms", result.elapsed_ms)
+            span.set_attribute("db.estimated_cost", result.estimated_cost)
+        log_event(
+            log,
+            "query executed",
+            stage="execute",
+            outcome="ok",
+            rows=len(result.rows),
+            truncated=result.truncated,
+            elapsed_ms=result.elapsed_ms,
+            estimated_cost=result.estimated_cost,
+        )
         return {"result": result, "error": None, "error_category": None}
 
     def explain(state: PipelineState) -> dict[str, Any]:
@@ -256,12 +357,14 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
         generated = state.get("generated")
         if validated is None or generated is None:
             return {}
-        detail = build_explanation(
-            tables=validated.tables,
-            joins=validated.joins,
-            assumptions=generated.assumptions,
-            schema=state.get("structure"),
-        )
+        with tracer().start_as_current_span("pipeline.explain") as span:
+            detail = build_explanation(
+                tables=validated.tables,
+                joins=validated.joins,
+                assumptions=generated.assumptions,
+                schema=state.get("structure"),
+            )
+            span.set_attribute("explain.uncertain_joins", len(detail.uncertain_joins))
         return {"detail": detail}
 
     def retry(state: PipelineState) -> dict[str, Any]:
@@ -303,11 +406,23 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
         chart: dict[str, Any] | None = None
         chart_skipped: str | None = None
         if generated is not None and result is not None and state.get("error") is None:
-            chart, chart_skipped = chart_for(
-                generated.chart,
-                list(result.columns),
-                [list(row) for row in result.rows],
-            )
+            with tracer().start_as_current_span("pipeline.chart") as span:
+                chart, chart_skipped = chart_for(
+                    generated.chart,
+                    list(result.columns),
+                    [list(row) for row in result.rows],
+                )
+                span.set_attribute("chart.drawn", chart is not None)
+                if chart_skipped:
+                    span.set_attribute("chart.skipped", chart_skipped)
+            if chart_skipped:
+                log_event(
+                    log,
+                    "chart skipped",
+                    stage="chart",
+                    outcome="skipped",
+                    chart_skipped=chart_skipped,
+                )
 
         final_answer = Answer(
             question=question,
@@ -382,14 +497,14 @@ def _failed_attempt(
     tokens: int,
 ) -> dict[str, Any]:
     """Record a failure: the error, the attempt log entry, and the token count."""
-    log = list(state.get("attempt_log", []))
-    log.append(AttemptRecord(number=attempt, error_category=category, tokens=tokens))
+    log_entries = list(state.get("attempt_log", []))
+    log_entries.append(AttemptRecord(number=attempt, error_category=category, tokens=tokens))
     return {
         "error": detail,
         "error_category": category,
         "failed_sql": failed_sql,
         "attempts": attempt,
-        "attempt_log": log,
+        "attempt_log": log_entries,
         "tokens": state.get("tokens", 0) + tokens,
     }
 
@@ -425,10 +540,25 @@ def _after_step(next_node: str, policy: RetryPolicy) -> Callable[[PipelineState]
             attempts=state.get("attempts", 1),
             tokens=state.get("tokens", 0),
         ):
+            log_event(
+                log,
+                "retrying",
+                stage="retry",
+                attempt=state.get("attempts", 1),
+                error_category=category,
+            )
             return "retry"
         return "format"
 
     return route_after_step
+
+
+def _outcome(result: Answer) -> str:
+    if result.clarification_question is not None:
+        return "clarify"
+    if result.error is not None:
+        return "error"
+    return "answered"
 
 
 def answer(
@@ -453,13 +583,30 @@ def answer(
     if not question.strip():
         raise ValueError("Question cannot be empty")
     started = perf_counter()
-    state = graph.invoke(
-        {
-            "question": question,
-            "today": today or date.today(),
-            "clarifications": list(clarifications),
-            "history": list(history),
-        }
+    with tracer().start_as_current_span("pipeline.answer") as span:
+        state = graph.invoke(
+            {
+                "question": question,
+                "today": today or date.today(),
+                "clarifications": list(clarifications),
+                "history": list(history),
+            }
+        )
+        elapsed_ms = round((perf_counter() - started) * 1000, 1)
+        final = replace(state["answer"], latency_ms=elapsed_ms)
+        span.set_attribute("answer.outcome", _outcome(final))
+        span.set_attribute("answer.attempts", final.attempts)
+        span.set_attribute("answer.tokens", final.tokens)
+        span.set_attribute("answer.latency_ms", elapsed_ms)
+
+    log_event(
+        log,
+        "question answered",
+        stage="answer",
+        outcome=_outcome(final),
+        attempts=final.attempts,
+        tokens=final.tokens,
+        latency_ms=elapsed_ms,
+        error_category=final.error_category,
     )
-    elapsed_ms = (perf_counter() - started) * 1000
-    return replace(state["answer"], latency_ms=round(elapsed_ms, 1))
+    return final

@@ -8,12 +8,27 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from pathlib import Path
+
+from dotenv import load_dotenv
 
 from querylens.llm import Provider
 from querylens.safety.policy import Policy
 
 DEFAULT_RO_DSN = "postgresql://querylens_ro:querylens_ro@localhost:5434/sample_business"
 DEFAULT_PROVIDER: Provider = "groq"
+
+
+def _load_env_file() -> None:
+    """Load variables from the project's .env file, if present.
+
+    Existing environment variables win, so a value set in the shell still
+    overrides the file. The file is looked up from this module's location, so
+    it works from any working directory.
+    """
+    project_root = Path(__file__).resolve().parents[2]
+    load_dotenv(project_root / ".env", override=False)
+
 
 #: Default model per provider. Override with QUERYLENS_MODEL. Check the provider's
 #: model list, since model names change over time.
@@ -133,7 +148,8 @@ def _parse_positive_int(name: str, raw: str) -> int:
 
 
 def load_settings() -> Settings:
-    """Build Settings from environment variables with defaults."""
+    """Build Settings from environment variables, after loading .env."""
+    _load_env_file()
     ro_dsn = os.environ.get("QUERYLENS_RO_DSN", DEFAULT_RO_DSN)
     provider = _parse_provider(os.environ.get("QUERYLENS_PROVIDER", DEFAULT_PROVIDER))
     encryption_key = os.environ.get("QUERYLENS_ENCRYPTION_KEY", "")

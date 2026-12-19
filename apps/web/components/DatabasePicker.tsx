@@ -14,21 +14,24 @@ type Props = {
   onChange: (id: string) => void;
 };
 
+const EMPTY_FORM = {
+  id: "",
+  display_name: "",
+  host: "localhost",
+  port: 5432,
+  dbname: "",
+  username: "",
+  password: "",
+  sslmode: "require",
+};
+
 export function DatabasePicker({ value, onChange }: Props) {
   const [items, setItems] = useState<DatabaseInfo[]>([]);
   const [open, setOpen] = useState(false);
   const [showForm, setShowForm] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
-  const [form, setForm] = useState({
-    id: "",
-    display_name: "",
-    host: "localhost",
-    port: 5432,
-    dbname: "",
-    username: "",
-    password: "",
-  });
+  const [form, setForm] = useState(EMPTY_FORM);
 
   async function reload() {
     setLoading(true);
@@ -53,8 +56,18 @@ export function DatabasePicker({ value, onChange }: Props) {
     e.preventDefault();
     setError(null);
     try {
-      const created = await registerDatabase(form);
+      // Trim identifiers and host. The password is sent as typed, since
+      // a password may legitimately contain spaces.
+      const created = await registerDatabase({
+        ...form,
+        id: form.id.trim(),
+        display_name: form.display_name.trim(),
+        host: form.host.trim(),
+        dbname: form.dbname.trim(),
+        username: form.username.trim(),
+      });
       setShowForm(false);
+      setForm(EMPTY_FORM);
       await reload();
       onChange(created.id);
     } catch (err) {
@@ -76,6 +89,17 @@ export function DatabasePicker({ value, onChange }: Props) {
 
   const current = items.find((d) => d.id === value);
 
+  const fields = [
+    ["id", "Id (slug)", "neon"],
+    ["display_name", "Display name", "Neon"],
+    ["host", "Host", "ep-xxx.region.aws.neon.tech"],
+    ["port", "Port", "5432"],
+    ["dbname", "Database name", "neondb"],
+    ["username", "Username", "neondb_owner"],
+    ["password", "Password", "••••••••"],
+    ["sslmode", "SSL mode (require for Neon)", "require"],
+  ] as const;
+
   return (
     <div className="relative">
       <button
@@ -90,9 +114,7 @@ export function DatabasePicker({ value, onChange }: Props) {
       {open && (
         <div className="absolute right-0 z-30 mt-2 w-72 rounded-xl border border-white/10 bg-zinc-950/95 p-2 shadow-xl backdrop-blur-xl">
           <div className="mb-1 flex items-center justify-between px-2 py-1">
-            <span className="text-xs text-muted">
-              {loading ? "Loading…" : "Databases"}
-            </span>
+            <span className="text-xs text-muted">{loading ? "Loading…" : "Databases"}</span>
             <button type="button" onClick={() => setOpen(false)} className="text-muted hover:text-ink">
               <X size={14} />
             </button>
@@ -157,21 +179,12 @@ export function DatabasePicker({ value, onChange }: Props) {
                 <X size={16} />
               </button>
             </div>
-            {(
-              [
-                ["id", "Id (slug)", "analytics"],
-                ["display_name", "Display name", "Analytics warehouse"],
-                ["host", "Host", "localhost"],
-                ["port", "Port", "5432"],
-                ["dbname", "Database name", "warehouse"],
-                ["username", "Username", "readonly"],
-                ["password", "Password", "••••••••"],
-              ] as const
-            ).map(([key, label, ph]) => (
+
+            {fields.map(([key, label, ph]) => (
               <label key={key} className="block space-y-1 text-xs">
                 <span className="text-muted">{label}</span>
                 <input
-                  required
+                  required={key !== "sslmode"}
                   type={key === "password" ? "password" : key === "port" ? "number" : "text"}
                   value={String(form[key])}
                   placeholder={ph}
@@ -185,7 +198,9 @@ export function DatabasePicker({ value, onChange }: Props) {
                 />
               </label>
             ))}
+
             {error && <p className="text-xs text-rose-300">{error}</p>}
+
             <button
               type="submit"
               className="w-full rounded-xl bg-gradient-to-r from-violet-500 to-fuchsia-500 py-2 text-sm font-medium"

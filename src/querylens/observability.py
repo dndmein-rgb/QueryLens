@@ -1,7 +1,7 @@
 """Request ids, structured logs, and OpenTelemetry setup.
 
 Everything that needs a request id reads it from `current_request_id()`, so
-the id travels from the HTTP layer into logs, spans, and the audit record
+the id travels from the HTTP layer into logs, spans, and LangSmith metadata
 without being passed through every function signature.
 """
 
@@ -20,7 +20,7 @@ from typing import Any
 
 from opentelemetry import trace
 from opentelemetry.sdk.resources import Resource
-from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace import ReadableSpan, Span, SpanProcessor, TracerProvider
 from opentelemetry.sdk.trace.export import (
     BatchSpanProcessor,
     ConsoleSpanExporter,
@@ -30,13 +30,35 @@ from opentelemetry.sdk.trace.export import (
 REQUEST_ID_HEADER = "X-Request-ID"
 PROMPT_VERSION = "2026-07-sql-v3"
 SERVICE_NAME = "querylens"
+NO_REQUEST = "none"
 
 #: Accept only short, safe ids from callers. Anything else is replaced.
 _VALID_INCOMING_ID = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 
 _request_id: ContextVar[str | None] = ContextVar("querylens_request_id", default=None)
 
-_LOG_FIELDS = ("request_id", "prompt_version", "stage", "attempt", "category")
+#: Fields a log record may carry. Anything else passed via `extra` is dropped,
+#: so an accidental `password=` or a large object never reaches the log.
+_LOG_FIELDS = (
+    "request_id",
+    "prompt_version",
+    "stage",
+    "attempt",
+    "category",
+    "outcome",
+    "rule",
+    "tables",
+    "sql",
+    "rows",
+    "truncated",
+    "elapsed_ms",
+    "estimated_cost",
+    "tokens",
+    "latency_ms",
+    "attempts",
+    "error_category",
+    "chart_skipped",
+)
 
 
 def new_request_id(incoming: str | None = None) -> str:
@@ -64,7 +86,7 @@ def bind_request_id(request_id: str) -> Iterator[None]:
 class JsonFormatter(logging.Formatter):
     """Render each record as one JSON object per line.
 
-    Adds the request id and any of the known context fields passed via `extra`.
+    Adds the request id and any known context field passed via `extra`.
     """
 
     def format(self, record: logging.LogRecord) -> str:
@@ -76,12 +98,31 @@ class JsonFormatter(logging.Formatter):
             "request_id": current_request_id(),
         }
         for name in _LOG_FIELDS:
+            if name == "request_id":
+                continue
             value = getattr(record, name, None)
-            if value is not None and name != "request_id":
+            if value is not None:
                 payload[name] = value
         if record.exc_info:
             payload["exception"] = self.formatException(record.exc_info)
         return json.dumps(payload, default=str)
+
+
+def log_event(
+    logger: logging.Logger,
+    message: str,
+    *,
+    stage: str,
+    level: int = logging.INFO,
+    **fields: Any,
+) -> None:
+    """Emit one structured event for a pipeline stage.
+
+    Only names in `_LOG_FIELDS` are kept. Callers pass what they know, and the
+    formatter writes it next to the request id.
+    """
+    safe = {k: v for k, v in fields.items() if k in _LOG_FIELDS}
+    logger.log(level, message, extra={"stage": stage, **safe})
 
 
 _configured = False
@@ -100,7 +141,39 @@ def configure_logging(level: str | None = None) -> None:
     _configured = True
 
 
+class RequestIdSpanProcessor(SpanProcessor):
+    """Stamps the current request id on every span when the span starts.
+
+    Spans created on worker threads inside a request still get the id, because
+    the id travels in a context variable. A span with no request in scope gets
+    no attribute.
+    """
+
+    def on_start(self, span: Span, parent_context: Any | None = None) -> None:
+        request_id = current_request_id()
+        if request_id:
+            span.set_attribute("request.id", request_id)
+
+    def on_end(self, span: ReadableSpan) -> None:
+        return None
+
+    def shutdown(self) -> None:
+        return None
+
+    def force_flush(self, timeout_millis: int = 30_000) -> bool:
+        return True
+
+
 _tracing_configured = False
+
+
+def langsmith_enabled() -> bool:
+    """True when LangSmith tracing is switched on and a key is present.
+
+    The key itself is never read into logs or returned.
+    """
+    flag = os.environ.get("LANGSMITH_TRACING", "").strip().lower()
+    return flag in {"1", "true", "yes"} and bool(os.environ.get("LANGSMITH_API_KEY"))
 
 
 def configure_tracing(service_name: str = SERVICE_NAME) -> TracerProvider:
@@ -116,8 +189,9 @@ def configure_tracing(service_name: str = SERVICE_NAME) -> TracerProvider:
         return existing
 
     provider = TracerProvider(resource=Resource.create({"service.name": service_name}))
-    endpoint = os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT")
+    provider.add_span_processor(RequestIdSpanProcessor())
 
+    endpoint = os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT")
     if endpoint:
         from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 
@@ -126,12 +200,15 @@ def configure_tracing(service_name: str = SERVICE_NAME) -> TracerProvider:
     elif os.environ.get("QUERYLENS_TRACE_CONSOLE", "0") == "1":
         provider.add_span_processor(SimpleSpanProcessor(ConsoleSpanExporter()))
 
+    _tracing_configured = True
     if not isinstance(existing, TracerProvider):
         trace.set_tracer_provider(provider)
-        _tracing_configured = True
+        logging.getLogger(__name__).info(
+            "tracing configured",
+            extra={"stage": "startup"},
+        )
         return provider
     # A provider was set by someone else (for example a test). Use it.
-    _tracing_configured = True
     return existing
 
 

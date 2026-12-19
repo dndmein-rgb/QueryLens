@@ -3,6 +3,10 @@
 The validator never executes anything. It returns a `ValidatedQuery` with
 normalized SQL and the tables and functions it uses, or raises
 `ValidationError` naming the rule it broke.
+
+Table and CTE resolution is checked explicitly against Postgres's rules,
+rather than trusting a parser's scope resolution, because parsers are more
+lenient than the database that will eventually run the query.
 """
 
 from __future__ import annotations
@@ -16,13 +20,10 @@ from sqlglot.errors import ParseError, TokenError
 from sqlglot.expressions.core import Expression
 
 from querylens.safety.errors import RuleCode, ValidationError
-from querylens.safety.policy import ALLOWED_SCHEMAS, Policy
+from querylens.safety.policy import ALLOWED_SCHEMAS, DENIED_TABLE_PREFIXES, Policy
 
 #: The SQL dialect used for parsing and for regenerating normalized SQL.
 DIALECT = "postgres"
-
-#: Prefixes reserved for system catalogs. A CTE may not borrow these names.
-RESERVED_PREFIXES = ("pg_", "information_schema")
 
 _FORBIDDEN_NODE_NAMES = (
     "Insert",
@@ -75,10 +76,9 @@ OPERATOR_NODES: tuple[type, ...] = tuple(
     if (cls := getattr(exp, name, None)) is not None
 )
 
-#: Structural nodes that sqlglot represents as functions but Postgres treats as
-#: syntax. `CASE WHEN ... THEN ... ELSE ... END` parses as `If`, and `CASE`
-#: itself is already on the function allowlist. Their operands are still checked
-#: because validation walks every child node.
+#: Structural nodes sqlglot represents as functions but Postgres treats as syntax.
+#: `CASE WHEN ... END` parses as `If`. Their operands are still checked, because
+#: validation walks every child node.
 STRUCTURAL_NODES: tuple[type, ...] = tuple(
     cls for name in ("If",) if (cls := getattr(exp, name, None)) is not None
 )
@@ -117,7 +117,7 @@ class ValidatedQuery:
     Attributes:
         sql: Normalized SQL regenerated from the AST. Execute this string, not
             the model's original text, so what runs is exactly what was checked.
-        tables: Table names the query references.
+        tables: Base table names the query references.
         functions: Function names the query calls.
         joins: Join conditions read from ON clauses and comma joins.
     """
@@ -152,57 +152,107 @@ def _children(value: object) -> list[Expression]:
     return []
 
 
-def _collect_table_refs(
-    node: Expression,
-    visible: frozenset[str],
-    out: list[TableRef],
-) -> None:
-    """Walk the AST, collecting table references that are not CTE names.
+def _cte_names(tree: Expression) -> set[str]:
+    """Every CTE alias defined anywhere in the query, lowercase."""
+    return {cte.alias.lower() for cte in tree.find_all(exp.CTE)}
 
-    Scope rules:
-    - The CTEs of a WITH clause are visible to the query that owns the clause.
-    - In a non-recursive WITH, CTE k sees only CTEs 0..k-1.
-    - In a RECURSIVE WITH, CTE k also sees itself.
-    - An unqualified table name is a CTE reference only when it is visible.
-      Qualified names always refer to real tables.
 
-    Args:
-        node: The current AST node.
-        visible: CTE names visible at this node, lowercase.
-        out: Accumulates the real table references found.
+def _check_cte_names(tree: Expression, policy: Policy) -> None:
+    """A CTE may not reuse a protected name or borrow a system-catalog prefix.
+
+    Without this, a CTE named after a denied table would hide that table from
+    the table check, and a CTE named `pg_authid` would appear legitimate.
     """
-    if isinstance(node, exp.Table):
-        name = node.name.lower()
-        schema = node.db.lower()
-        catalog = node.catalog.lower()
-        if not schema and not catalog and name in visible:
-            return
-        out.append(TableRef(name=name, schema=schema, catalog=catalog))
-        return
+    for cte in tree.find_all(exp.CTE):
+        alias = cte.alias.lower()
+        if alias in policy.denied_tables or alias.startswith(DENIED_TABLE_PREFIXES):
+            raise ValidationError(
+                RuleCode.TABLE_NOT_ALLOWED,
+                f"CTE name {alias!r} collides with a protected name",
+            )
 
-    scope = visible
 
-    # Find the WITH clause by type, not by argument key, so this does not
-    # depend on how sqlglot names the slot.
-    with_clause: exp.With | None = None
-    for value in node.args.values():
-        if isinstance(value, exp.With):
-            with_clause = value
-            break
+def _check_cte_order(tree: Expression) -> None:
+    """A non-recursive WITH may reference only the CTEs defined before it.
 
-    if with_clause is not None:
+    Postgres rejects a forward reference. The parser may resolve it silently,
+    so this check enforces the database's rule itself.
+    """
+    for with_clause in tree.find_all(exp.With):
+        ctes = list(with_clause.expressions)
+        names = [cte.alias.lower() for cte in ctes]
         recursive = bool(with_clause.args.get("recursive"))
-        for cte in with_clause.expressions:
-            alias = cte.alias.lower()
-            body_scope = (scope | {alias}) if recursive else scope
-            _collect_table_refs(cte.this, body_scope, out)
-            scope = scope | {alias}
+        for index, cte in enumerate(ctes):
+            allowed_later = set(names[index + 1 :])
+            if recursive:
+                # A recursive CTE may reference itself, but not a later sibling.
+                allowed_later.discard(names[index])
+            for table in cte.this.find_all(exp.Table):
+                if table.db or table.catalog:
+                    continue
+                if table.name.lower() in allowed_later:
+                    raise ValidationError(
+                        RuleCode.TABLE_NOT_ALLOWED,
+                        f"CTE {names[index]!r} references {table.name.lower()!r}, "
+                        "which is defined after it",
+                    )
 
-    for value in node.args.values():
-        if value is with_clause:
+
+def _check_qualified_names(tree: Expression) -> None:
+    """A schema-qualified name always refers to a real table, never a CTE.
+
+    If a qualified name shares its name with a CTE, the query is refused
+    rather than resolved, because the intent is ambiguous.
+    """
+    ctes = _cte_names(tree)
+    for table in tree.find_all(exp.Table):
+        if (table.db or table.catalog) and table.name.lower() in ctes:
+            raise ValidationError(
+                RuleCode.TABLE_NOT_ALLOWED,
+                f"qualified name {table.sql()!r} is ambiguous with a CTE of the same name",
+            )
+
+
+def _collect_table_refs(tree: Expression) -> list[TableRef]:
+    """Every table reference that is not an unqualified CTE name.
+
+    An unqualified name is a CTE reference only if some CTE in the query has
+    that name. The stricter checks above have already rejected the cases where
+    this shortcut would be wrong, so a name-based test is safe here.
+    """
+    ctes = _cte_names(tree)
+    refs: list[TableRef] = []
+    for table in tree.find_all(exp.Table):
+        name = table.name.lower()
+        schema = table.db.lower()
+        catalog = table.catalog.lower()
+        if not schema and not catalog and name in ctes:
             continue
-        for child in _children(value):
-            _collect_table_refs(child, scope, out)
+        refs.append(TableRef(name=name, schema=schema, catalog=catalog))
+    return refs
+
+
+def _extract_joins(tree: Expression) -> tuple[JoinCondition, ...]:
+    """Read every join in the query. Joins with no usable equality become (None, None)."""
+    aliases = _alias_map(tree)
+    joins: list[JoinCondition] = []
+    for join in tree.find_all(exp.Join):
+        on = join.args.get("on")
+        pairs: list[JoinCondition] = []
+        if isinstance(on, Expression):
+            for eq in on.find_all(exp.EQ):
+                if isinstance(eq.left, exp.Column) and isinstance(eq.right, exp.Column):
+                    pairs.append(
+                        JoinCondition(
+                            left=_resolve_column(eq.left, aliases),
+                            right=_resolve_column(eq.right, aliases),
+                        )
+                    )
+        if pairs:
+            joins.extend(pairs)
+        else:
+            joins.append(JoinCondition(left=None, right=None))
+    return tuple(joins)
 
 
 def _alias_map(tree: Expression) -> dict[str, str]:
@@ -211,7 +261,7 @@ def _alias_map(tree: Expression) -> dict[str, str]:
     A name that two different tables claim is dropped, so any column qualified
     with it resolves to nothing rather than to the wrong table.
     """
-    cte_names = {cte.alias.lower() for cte in tree.find_all(exp.CTE)}
+    cte_names = _cte_names(tree)
     mapping: dict[str, str] = {}
     clashes: set[str] = set()
     for table in tree.find_all(exp.Table):
@@ -238,27 +288,11 @@ def _resolve_column(column: exp.Column, aliases: dict[str, str]) -> ColumnRef | 
     return ColumnRef(table=table, column=column.name.lower())
 
 
-def _extract_joins(tree: Expression) -> tuple[JoinCondition, ...]:
-    """Read every join in the query. Joins with no usable equality become (None, None)."""
-    aliases = _alias_map(tree)
-    joins: list[JoinCondition] = []
-    for join in tree.find_all(exp.Join):
-        on = join.args.get("on")
-        pairs: list[JoinCondition] = []
-        if isinstance(on, Expression):
-            for eq in on.find_all(exp.EQ):
-                if isinstance(eq.left, exp.Column) and isinstance(eq.right, exp.Column):
-                    pairs.append(
-                        JoinCondition(
-                            left=_resolve_column(eq.left, aliases),
-                            right=_resolve_column(eq.right, aliases),
-                        )
-                    )
-        if pairs:
-            joins.extend(pairs)
-        else:
-            joins.append(JoinCondition(left=None, right=None))
-    return tuple(joins)
+def _function_name(func: exp.Func) -> str:
+    """Return a function's lowercase name, handling unknown functions."""
+    if isinstance(func, exp.Anonymous):
+        return str(func.this).lower()
+    return func.sql_name().lower()
 
 
 def validate(sql_text: str, policy: Policy | None = None) -> ValidatedQuery:
@@ -266,8 +300,8 @@ def validate(sql_text: str, policy: Policy | None = None) -> ValidatedQuery:
 
     Checks run in this order: non-empty, parseable, exactly one statement,
     root is a SELECT (or UNION), no forbidden node anywhere, no clock
-    functions, CTE names not reserved, every table reference allowed under
-    scope-aware CTE resolution, every function allowed.
+    functions, CTE names not protected, CTE order valid, qualified names not
+    ambiguous with CTEs, every table reference allowed, every function allowed.
 
     Args:
         sql_text: The SQL string produced by the model.
@@ -287,13 +321,9 @@ def validate(sql_text: str, policy: Policy | None = None) -> ValidatedQuery:
     try:
         parsed = sqlglot.parse(sql_text, read=DIALECT)
     except (ParseError, TokenError) as exc:
-        raise ValidationError(
-            RuleCode.PARSE_ERROR,
-            f"could not parse SQL: {exc}",
-        ) from exc
+        raise ValidationError(RuleCode.PARSE_ERROR, f"could not parse SQL: {exc}") from exc
 
     statements = [statement for statement in parsed if statement is not None]
-
     if len(statements) != 1:
         raise ValidationError(
             RuleCode.NOT_SINGLE_STATEMENT,
@@ -309,76 +339,53 @@ def validate(sql_text: str, policy: Policy | None = None) -> ValidatedQuery:
         )
 
     forbidden = next(tree.find_all(*FORBIDDEN_NODES), None)
-
     if forbidden is not None:
         raise ValidationError(
             RuleCode.FORBIDDEN_NODE,
             f"{type(forbidden).__name__} is not allowed inside a query",
         )
 
-    clock = next(tree.find_all(*CLOCK_NODES), None)
-
-    if clock is not None:
+    if next(tree.find_all(*CLOCK_NODES), None) is not None:
         raise ValidationError(
             RuleCode.FUNCTION_DENIED,
             "clock functions are not allowed; use the reference date instead",
         )
 
-    for cte in tree.find_all(exp.CTE):
-        alias = cte.alias.lower()
-
-        if alias.startswith(RESERVED_PREFIXES):
-            raise ValidationError(
-                RuleCode.TABLE_NOT_ALLOWED,
-                f"CTE name {alias!r} uses a reserved prefix",
-            )
-
-    refs: list[TableRef] = []
-    _collect_table_refs(tree, frozenset(), refs)
+    _check_cte_names(tree, policy)
+    _check_cte_order(tree)
+    _check_qualified_names(tree)
 
     tables: set[str] = set()
-
-    for ref in refs:
+    for ref in _collect_table_refs(tree):
         if ref.catalog:
             raise ValidationError(
                 RuleCode.TABLE_NOT_ALLOWED,
                 f"catalog {ref.catalog!r} is not allowed",
             )
-
         if ref.schema not in ALLOWED_SCHEMAS:
             raise ValidationError(
                 RuleCode.TABLE_NOT_ALLOWED,
                 f"schema {ref.schema!r} is not allowed",
             )
-
-        if ref.name in policy.denied_tables:
+        if ref.name.startswith(DENIED_TABLE_PREFIXES) or ref.name in policy.denied_tables:
             raise ValidationError(
                 RuleCode.TABLE_NOT_ALLOWED,
                 f"table {ref.name!r} is not allowed",
             )
-
         tables.add(ref.name)
 
     functions: set[str] = set()
-
     for func in tree.find_all(exp.Func):
         if isinstance(func, OPERATOR_NODES + STRUCTURAL_NODES):
             continue
-
         name = _function_name(func)
-
         if name in policy.denied_functions:
-            raise ValidationError(
-                RuleCode.FUNCTION_DENIED,
-                f"function {name!r} is denied",
-            )
-
+            raise ValidationError(RuleCode.FUNCTION_DENIED, f"function {name!r} is denied")
         if name not in policy.allowed_functions:
             raise ValidationError(
                 RuleCode.FUNCTION_NOT_ALLOWED,
                 f"function {name!r} is not on the allowlist",
             )
-
         functions.add(name)
 
     # The single trust boundary: every rule above has passed, and this is the
@@ -389,18 +396,3 @@ def validate(sql_text: str, policy: Policy | None = None) -> ValidatedQuery:
         functions=frozenset(functions),
         joins=_extract_joins(tree),
     )
-
-
-def _function_name(func: exp.Func) -> str:
-    """Return a function's lowercase name, handling unknown functions.
-
-    Args:
-        func: A function node from the AST.
-
-    Returns:
-        The lowercase function name.
-    """
-    if isinstance(func, exp.Anonymous):
-        return str(func.this).lower()
-
-    return func.sql_name().lower()

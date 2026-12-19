@@ -1,6 +1,13 @@
 import pytest
 
+from querylens import config
 from querylens.config import load_settings
+
+
+@pytest.fixture(autouse=True)
+def _no_dotenv(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep the developer's .env out of config tests."""
+    monkeypatch.setattr(config, "_load_env_file", lambda: None)
 
 
 def test_encryption_key_is_read_from_environment(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -173,3 +173,23 @@ def test_clock_functions_are_refused(sql: str) -> None:
     """Relative dates must come from the reference date, so output is reproducible."""
     with pytest.raises(ValidationError):
         validate(sql)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT * FROM pg_authid",
+        "SELECT * FROM PG_AUTHID",
+        'SELECT * FROM "PG_Authid"',
+        "SELECT * FROM information_schema.tables",
+    ],
+)
+def test_system_catalog_names_are_denied_in_any_case(sql: str) -> None:
+    with pytest.raises(ValidationError) as info:
+        validate(sql)
+    assert info.value.rule is RuleCode.TABLE_NOT_ALLOWED
+
+
+def test_forward_cte_reference_is_a_real_table() -> None:
+    with pytest.raises(ValidationError):
+        validate("WITH a AS (SELECT * FROM b), b AS (SELECT 1 AS x) SELECT * FROM a")

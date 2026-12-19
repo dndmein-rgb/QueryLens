@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Request, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from querylens.auth.dependencies import AuthContext
 from querylens.databases.store import (
@@ -17,8 +17,12 @@ from querylens.databases.store import (
     list_for_user,
 )
 
+SSL_MODES = ("disable", "allow", "prefer", "require", "verify-ca", "verify-full")
+
 
 class DatabaseCreate(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=False)
+
     id: str = Field(pattern=r"^[a-z][a-z0-9_-]{0,63}$", max_length=64)
     display_name: str = Field(min_length=1, max_length=120)
     host: str = Field(min_length=1, max_length=255)
@@ -26,7 +30,21 @@ class DatabaseCreate(BaseModel):
     dbname: str = Field(min_length=1, max_length=63)
     username: str = Field(min_length=1, max_length=63)
     password: str = Field(min_length=1, max_length=256)
-    sslmode: str = Field(default="prefer", max_length=32)
+    sslmode: Literal["disable", "allow", "prefer", "require", "verify-ca", "verify-full"] = (
+        "require"
+    )
+
+    @field_validator("id", "display_name", "host", "dbname", "username", mode="before")
+    @classmethod
+    def _strip(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
+
+    @field_validator("host", "dbname", "username")
+    @classmethod
+    def _no_inner_spaces(cls, value: str) -> str:
+        if any(ch.isspace() for ch in value):
+            raise ValueError("must not contain spaces")
+        return value
 
 
 class DatabaseOut(BaseModel):

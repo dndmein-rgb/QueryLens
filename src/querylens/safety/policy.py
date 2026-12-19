@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 #: Tables the assistant may never read, even in the public schema. Keep
-#: credentials, session tokens, and migration metadata here.
+#: credentials, session tokens, audit data, and migration metadata here.
 DENIED_TABLES: frozenset[str] = frozenset(
     {
         "account",
@@ -21,8 +21,13 @@ DENIED_TABLES: frozenset[str] = frozenset(
         "users",
         "registered_databases",
         "query_audit",
+        "audit_log",
     }
 )
+
+#: Name prefixes that always mean a system catalog, regardless of case or quoting.
+DENIED_TABLE_PREFIXES: tuple[str, ...] = ("pg_", "information_schema")
+
 #: Schemas a table reference may name. An empty string means "unqualified",
 #: which resolves through search_path to public.
 ALLOWED_SCHEMAS: frozenset[str] = frozenset({"", "public"})
@@ -78,7 +83,7 @@ class Policy:
     """The complete set of limits applied to one query.
 
     Attributes:
-        allowed_tables: Table names (lowercase) the query may reference.
+        denied_tables: Table names (lowercase) the query may never reference.
         allowed_functions: Function names (lowercase) the query may call.
         denied_functions: Function names that are rejected with a specific rule.
         row_limit: Maximum rows returned. The executor fetches one extra row to
