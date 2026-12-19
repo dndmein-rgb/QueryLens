@@ -1,5 +1,18 @@
 -- Append-only audit trail for every question. Result rows are never stored.
 -- The application role may INSERT and SELECT only. UPDATE and DELETE are revoked.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'querylens_app') THEN
+        CREATE ROLE querylens_app LOGIN PASSWORD 'querylens_app';
+    END IF;
+END
+$$;
+
+GRANT CONNECT ON DATABASE sample_business TO querylens_app;
+GRANT USAGE ON SCHEMA public TO querylens_app;
+GRANT INSERT, SELECT ON query_audit TO querylens_app;
+GRANT USAGE ON SEQUENCE query_audit_id_seq TO querylens_app;
+REVOKE UPDATE, DELETE, TRUNCATE ON query_audit FROM PUBLIC;
 
 CREATE TABLE IF NOT EXISTS query_audit (
     id           BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,

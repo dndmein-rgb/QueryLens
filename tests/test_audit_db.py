@@ -1,5 +1,6 @@
 """The audit table is append-only for the application role, enforced by the database."""
 
+import os
 import uuid
 
 import psycopg
@@ -9,8 +10,9 @@ from querylens.audit import AuditRecord, write_audit
 
 
 @pytest.fixture
-def auth_conn(auth_dsn):
-    with psycopg.connect(auth_dsn) as conn:
+def auth_conn():
+    dsn = os.environ["QUERYLENS_AUTH_APP_DSN"]
+    with psycopg.connect(dsn) as conn:
         yield conn
 
 
