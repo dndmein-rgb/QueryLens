@@ -400,6 +400,10 @@ def create_app(
         except Exception:
             log.exception("audit write failed", extra={"stage": "audit"})
 
+    @app.get("/health")
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
+
     @app.post("/query", response_model=QueryResponse)
     def query(req: QueryRequest, request: Request) -> QueryResponse:
         started = time.perf_counter()
