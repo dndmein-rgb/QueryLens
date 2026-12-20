@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from typing import Any, Literal
+from urllib.parse import quote
 
+import psycopg
 from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -17,8 +19,6 @@ from querylens.databases.store import (
     list_for_user,
 )
 
-SSL_MODES = ("disable", "allow", "prefer", "require", "verify-ca", "verify-full")
-
 
 class DatabaseCreate(BaseModel):
     model_config = ConfigDict(str_strip_whitespace=False)
@@ -30,11 +30,23 @@ class DatabaseCreate(BaseModel):
     dbname: str = Field(min_length=1, max_length=63)
     username: str = Field(min_length=1, max_length=63)
     password: str = Field(min_length=1, max_length=256)
-    sslmode: Literal["disable", "allow", "prefer", "require", "verify-ca", "verify-full"] = (
-        "require"
-    )
+    sslmode: Literal[
+        "disable",
+        "allow",
+        "prefer",
+        "require",
+        "verify-ca",
+        "verify-full",
+    ] = "require"
 
-    @field_validator("id", "display_name", "host", "dbname", "username", mode="before")
+    @field_validator(
+        "id",
+        "display_name",
+        "host",
+        "dbname",
+        "username",
+        mode="before",
+    )
     @classmethod
     def _strip(cls, value: object) -> object:
         return value.strip() if isinstance(value, str) else value
@@ -58,6 +70,37 @@ class DatabaseOut(BaseModel):
     builtin: bool = False
 
 
+def _probe_connection(
+    host: str,
+    port: int,
+    dbname: str,
+    username: str,
+    password: str,
+    sslmode: str,
+) -> None:
+    """Validate database connectivity before storing credentials."""
+
+    dsn = (
+        f"postgresql://{quote(username, safe='')}:"
+        f"{quote(password, safe='')}"
+        f"@{host}:{port}/{quote(dbname, safe='')}"
+        f"?sslmode={sslmode}"
+    )
+
+    try:
+        with psycopg.connect(dsn, connect_timeout=5) as conn:
+            conn.execute("SELECT 1")
+
+    except psycopg.Error as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=(
+                "Could not connect to the supplied database. "
+                "Check the hostname, port, credentials, and SSL settings."
+            ),
+        ) from exc
+
+
 def build_database_router(
     *,
     connect: Callable[[], Any],
@@ -70,6 +113,7 @@ def build_database_router(
     @router.get("", response_model=list[DatabaseOut])
     def list_databases(request: Request) -> list[DatabaseOut]:
         auth = current_user(request)
+
         out: list[DatabaseOut] = [
             DatabaseOut(
                 id=db_id,
@@ -83,6 +127,7 @@ def build_database_router(
             )
             for db_id in sorted(builtin)
         ]
+
         with connect() as conn:
             for row in list_for_user(conn, auth.user_id):
                 out.append(
@@ -97,15 +142,42 @@ def build_database_router(
                         builtin=False,
                     )
                 )
+
         return out
 
-    @router.post("", response_model=DatabaseOut, status_code=status.HTTP_201_CREATED)
-    def register_database(body: DatabaseCreate, request: Request) -> DatabaseOut:
+    @router.post(
+        "",
+        response_model=DatabaseOut,
+        status_code=status.HTTP_201_CREATED,
+    )
+    def register_database(
+        body: DatabaseCreate,
+        request: Request,
+    ) -> DatabaseOut:
         auth = current_user(request)
+
         if body.id in builtin:
-            raise HTTPException(status_code=409, detail="id is reserved for a built-in database")
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="database id is reserved for a built-in database",
+            )
+
         if not encryption_key:
-            raise HTTPException(status_code=500, detail="encryption key is not configured")
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="encryption key is not configured",
+            )
+
+        # Validate credentials before persisting them.
+        _probe_connection(
+            host=body.host,
+            port=body.port,
+            dbname=body.dbname,
+            username=body.username,
+            password=body.password,
+            sslmode=body.sslmode,
+        )
+
         with connect() as conn:
             try:
                 row = create(
@@ -121,9 +193,15 @@ def build_database_router(
                     sslmode=body.sslmode,
                     encryption_key=encryption_key,
                 )
+
                 conn.commit()
+
             except DatabaseConflict as exc:
-                raise HTTPException(status_code=409, detail="database id already exists") from exc
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail="database id already exists",
+                ) from exc
+
         return DatabaseOut(
             id=row.id,
             display_name=row.display_name,
@@ -135,16 +213,31 @@ def build_database_router(
             builtin=False,
         )
 
-    @router.delete("/{database_id}", status_code=status.HTTP_204_NO_CONTENT)
-    def remove_database(database_id: str, request: Request) -> None:
+    @router.delete(
+        "/{database_id}",
+        status_code=status.HTTP_204_NO_CONTENT,
+    )
+    def remove_database(
+        database_id: str,
+        request: Request,
+    ) -> None:
         auth = current_user(request)
+
         if database_id in builtin:
-            raise HTTPException(status_code=400, detail="cannot delete a built-in database")
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="cannot delete a built-in database",
+            )
+
         with connect() as conn:
             try:
                 delete_for_user(conn, auth.user_id, database_id)
                 conn.commit()
+
             except DatabaseNotFound as exc:
-                raise HTTPException(status_code=404, detail="database not found") from exc
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="database not found",
+                ) from exc
 
     return router

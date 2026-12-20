@@ -58,7 +58,7 @@ from querylens.pipeline.graph import Answer, PipelineGraph
 from querylens.pipeline.session import RedisSessionStore, SessionStore
 from querylens.safety.errors import ExecutionError, ValidationError
 from querylens.safety.executor import run_query
-from querylens.safety.pools import PoolRegistry
+from querylens.safety.pools import PoolRegistry, set_default_registry
 from querylens.safety.validator import validate as validate_sql
 from querylens.schema.introspect import introspect
 from querylens.schema.models import Schema
@@ -276,6 +276,7 @@ def create_app(
         max_size=cfg.db_pool_max,
         timeout_s=cfg.db_pool_timeout_s,
     )
+    set_default_registry(registry)
     checkpoints: CheckpointStore | None = None
     if cfg.checkpoint_dsn:
         checkpoints = CheckpointStore(cfg.checkpoint_dsn)
