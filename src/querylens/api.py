@@ -15,6 +15,7 @@ import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager
 from datetime import date
+from pathlib import Path
 from typing import Any
 
 import psycopg
@@ -22,6 +23,7 @@ import redis
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from querylens.analysis.intent import Intent, detect_intent
@@ -664,6 +666,11 @@ def create_app(
             media_type="text/csv",
             headers={"Content-Disposition": 'attachment; filename="export.csv"'},
         )
+
+    web_dir = Path(__file__).resolve().parents[2] / "web" / "out"
+    if web_dir.is_dir():
+        # Mounted last so API routes (/query, /auth, /databases, ...) match first.
+        app.mount("/", StaticFiles(directory=web_dir, html=True), name="web")
 
     return app
 
