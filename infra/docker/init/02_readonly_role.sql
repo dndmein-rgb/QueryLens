@@ -5,12 +5,12 @@
 DO $$
 BEGIN
     IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'querylens_ro') THEN
-        CREATE ROLE querylens_ro LOGIN PASSWORD 'querylens_ro';
+        CREATE ROLE querylens_ro LOGIN PASSWORD 'querylens_ro@Qwe';
     END IF;
 END
 $$;
 
-GRANT CONNECT ON DATABASE sample_business TO querylens_ro;
+GRANT CONNECT ON DATABASE neondb TO querylens_ro;
 GRANT USAGE ON SCHEMA public TO querylens_ro;
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO querylens_ro;
 

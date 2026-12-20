@@ -27,15 +27,23 @@ CREATE INDEX IF NOT EXISTS idx_query_audit_user ON query_audit (user_id, created
 DO $$
 BEGIN
     IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'querylens_app') THEN
-        CREATE ROLE querylens_app LOGIN PASSWORD 'querylens_app';
+        CREATE ROLE querylens_app LOGIN PASSWORD 'REPLACE_WITH_STRONG_PASSWORD';
     END IF;
 END
 $$;
 
--- Lock the table down. Revoke first, then grant only what the app needs.
-REVOKE UPDATE, DELETE, TRUNCATE ON query_audit FROM PUBLIC;
-
-GRANT CONNECT ON DATABASE sample_business TO querylens_app;
+-- Database and schema access.
+GRANT CONNECT ON DATABASE neondb TO querylens_app;
 GRANT USAGE ON SCHEMA public TO querylens_app;
+
+-- Authentication and registered database operations.
+GRANT SELECT, INSERT, UPDATE, DELETE
+ON users, refresh_tokens, registered_databases
+TO querylens_app;
+
+-- Append-only audit permissions.
+REVOKE UPDATE, DELETE, TRUNCATE
+ON query_audit FROM PUBLIC, querylens_app;
+
 GRANT INSERT, SELECT ON query_audit TO querylens_app;
 GRANT USAGE ON SEQUENCE query_audit_id_seq TO querylens_app;

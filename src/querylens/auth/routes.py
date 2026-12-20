@@ -6,6 +6,7 @@ even when the email is unknown, so response time does not reveal accounts.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from typing import Annotated, Any
@@ -29,6 +30,7 @@ from querylens.auth.refresh import (
 from querylens.auth.tokens import ACCESS_TTL, issue_access_token
 from querylens.auth.users import EmailTaken, create_user, find_user_by_email, find_user_by_id
 
+logger = logging.getLogger(__name__)
 # A real Argon2 hash verified when the email is unknown, so timing does not reveal accounts.
 _DUMMY_HASH = hash_password("timing-equalizer-value")
 
@@ -116,30 +118,60 @@ def build_router(
     def login(body: LoginIn, request: Request, response: Response) -> TokenOut:
         email = str(body.email).lower()
         ip = _client_ip(request)
-        if limiter.is_locked(email, ip):
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="too many failed attempts; try again later",
+
+        logger.info("Login attempt started")
+
+        try:
+            if limiter.is_locked(email, ip):
+                raise HTTPException(
+                    status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                    detail="too many failed attempts; try again later",
+                )
+
+            logger.info("Login limiter check passed")
+
+            with connect() as conn:
+                logger.info("AUTH database connection established")
+
+                user = find_user_by_email(conn, email)
+                logger.info("User lookup completed; found=%s", user is not None)
+
+                ok = verify_password(
+                    user.password_hash if user else _DUMMY_HASH,
+                    body.password,
+                )
+                logger.info("Password verification completed")
+
+                if user is None or not ok:
+                    limiter.record_failure(email, ip)
+                    raise HTTPException(
+                        status_code=status.HTTP_401_UNAUTHORIZED,
+                        detail="invalid email or password",
+                    )
+
+                issued = issue_login(conn, user.id)
+                logger.info("Refresh-token creation completed")
+
+                conn.commit()
+                logger.info("Login transaction committed")
+
+            limiter.reset_email(email)
+
+            access_token = issue_access_token(user.id, secret)
+            logger.info("Access token generated")
+
+            set_refresh_cookie(response, issued.token)
+
+            return TokenOut(
+                access_token=access_token,
+                expires_in=int(ACCESS_TTL.total_seconds()),
             )
 
-        with connect() as conn:
-            user = find_user_by_email(conn, email)
-            ok = verify_password(user.password_hash if user else _DUMMY_HASH, body.password)
-            if user is None or not ok:
-                limiter.record_failure(email, ip)
-                raise HTTPException(
-                    status_code=status.HTTP_401_UNAUTHORIZED,
-                    detail="invalid email or password",
-                )
-            issued = issue_login(conn, user.id)
-            conn.commit()
-
-        limiter.reset_email(email)
-        set_refresh_cookie(response, issued.token)
-        return TokenOut(
-            access_token=issue_access_token(user.id, secret),
-            expires_in=int(ACCESS_TTL.total_seconds()),
-        )
+        except HTTPException:
+            raise
+        except Exception:
+            logger.exception("Unhandled exception during login")
+            raise
 
     @router.post("/refresh", response_model=TokenOut)
     def refresh(
