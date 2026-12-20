@@ -1,6 +1,8 @@
 "use client";
 
-import { AlertCircle } from "lucide-react";
+import { useState } from "react";
+import { AlertCircle, RefreshCw } from "lucide-react";
+import { ApiError, rerunSql } from "@/lib/api";
 import type { QueryResponse } from "@/lib/schema";
 import { AnalysisPanel } from "./AnalysisPanel";
 import { ChartView } from "./ChartView";
@@ -8,8 +10,25 @@ import { ExplainPanel } from "./ExplainPanel";
 import { ExportButton } from "./ExportButton";
 import { ResultsTable } from "./ResultsTable";
 
-export function AssistantCard({ response }: { response: QueryResponse }) {
+export function AssistantCard({ response: initial }: { response: QueryResponse }) {
+  const [response, setResponse] = useState<QueryResponse>(initial);
+  const [rerunning, setRerunning] = useState(false);
+  const [rerunError, setRerunError] = useState<string | null>(null);
   const { error, error_category: category, sql } = response;
+
+  async function rerun() {
+    if (!sql) return;
+    setRerunning(true);
+    setRerunError(null);
+    try {
+      const fresh = await rerunSql(sql);
+      setResponse({ ...response, columns: fresh.columns, rows: fresh.rows, truncated: fresh.truncated });
+    } catch (err) {
+      setRerunError(err instanceof ApiError ? err.message : "Re-run failed.");
+    } finally {
+      setRerunning(false);
+    }
+  }
 
   if (error) {
     return (
@@ -23,6 +42,23 @@ export function AssistantCard({ response }: { response: QueryResponse }) {
             <p className="text-sm text-ink/90 break-words">{error}</p>
           </div>
         </div>
+
+        {response.attempt_log.length > 0 && (
+          <div className="space-y-1">
+            <p className="text-xs font-medium tracking-wider text-muted uppercase">
+              What was tried
+            </p>
+            <ol className="space-y-1 text-xs text-muted">
+              {response.attempt_log.map((a) => (
+                <li key={a.number}>
+                  Attempt {a.number}: {a.error_category ?? "ok"}
+                  {a.rule ? ` (${a.rule})` : ""}
+                </li>
+              ))}
+            </ol>
+          </div>
+        )}
+
         {sql && (
           <ExplainPanel
             sql={sql}
@@ -63,6 +99,8 @@ export function AssistantCard({ response }: { response: QueryResponse }) {
         truncated={response.truncated}
       />
 
+      {rerunError && <p className="text-xs text-rose-300">{rerunError}</p>}
+
       {sql && (
         <div className="flex flex-wrap items-center justify-between gap-3">
           <ExplainPanel
@@ -72,7 +110,18 @@ export function AssistantCard({ response }: { response: QueryResponse }) {
             joins={response.joins}
             uncertainJoins={response.uncertain_joins}
           />
-          <ExportButton sql={sql} />
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={rerun}
+              disabled={rerunning}
+              className="inline-flex items-center gap-1.5 rounded-full border border-white/10 px-3 py-1 text-xs text-muted transition hover:border-violet-400/50 hover:text-ink disabled:opacity-40"
+            >
+              <RefreshCw size={12} className={rerunning ? "animate-spin" : ""} />
+              Re-run SQL
+            </button>
+            <ExportButton sql={sql} />
+          </div>
         </div>
       )}
     </div>

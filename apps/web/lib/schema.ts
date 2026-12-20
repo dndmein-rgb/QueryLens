@@ -18,6 +18,14 @@ export const JoinSchema = z.object({
 });
 export type Join = z.infer<typeof JoinSchema>;
 
+export const AttemptSchema = z.object({
+  number: z.number(),
+  error_category: z.string().nullable(),
+  tokens: z.number(),
+  rule: z.string().nullable().optional(),
+});
+export type Attempt = z.infer<typeof AttemptSchema>;
+
 export const AnalysisSchema = z.object({
   kind: z.enum(["compare", "anomaly"]),
   grounded: z.boolean(),
@@ -51,8 +59,10 @@ export const QueryResponseSchema = z.object({
   tokens: z.number(),
   latency_ms: z.number(),
   attempts: z.number(),
+  attempt_log: z.array(AttemptSchema).default([]),
   chart: ChartPayloadSchema.nullable().default(null),
   chart_skipped: z.string().nullable().default(null),
   analysis: AnalysisSchema.nullable().default(null),
+  data_through: z.string().nullable().default(null),
 });
 export type QueryResponse = z.infer<typeof QueryResponseSchema>;

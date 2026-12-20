@@ -88,6 +88,7 @@ class Conversation:
             self._today,
             clarifications=self._session.clarifications,
             history=self._session.turns[-MAX_TURNS:],
+            session_id=self._session.session_id,
         )
         self._record(question, result)
         self._store.save(self._session)

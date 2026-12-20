@@ -1,10 +1,10 @@
-"""HTTP API: auth endpoints, ``POST /query``, and ``POST /export.csv``.
+"""HTTP API: auth endpoints, ``POST /query``, ``POST /rerun``, and ``POST /export.csv``.
 
 Run with::
 
     uv run uvicorn querylens.api:create_app --factory --reload
 
-``/query`` and ``/export.csv`` require a bearer access token.
+``/query``, ``/rerun``, and ``/export.csv`` require a bearer access token.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from querylens.analysis.intent import Intent, detect_intent
-from querylens.analysis.service import AnalysisReport, run_analysis
+from querylens.analysis.service import AnalysisReport, fetch_data_end, run_analysis
 from querylens.app import make_cache, make_graph
 from querylens.audit import AuditRecord, write_audit
 from querylens.auth.cookies import CookieSettings
@@ -34,6 +34,7 @@ from querylens.auth.dependencies import AuthContext, make_current_user
 from querylens.auth.ratelimit import LoginLimiter
 from querylens.auth.routes import build_router
 from querylens.auth.tokens import check_secret
+from querylens.checkpoint import CheckpointStore
 from querylens.config import Settings, load_settings
 from querylens.databases.routes import build_database_router
 from querylens.databases.store import DatabaseNotFound, resolve_dsn
@@ -54,12 +55,16 @@ from querylens.pipeline.explain import JoinCheck
 from querylens.pipeline.graph import Answer, PipelineGraph
 from querylens.pipeline.session import RedisSessionStore, SessionStore
 from querylens.safety.errors import ExecutionError, ValidationError
+from querylens.safety.executor import run_query
 from querylens.safety.pools import PoolRegistry
+from querylens.safety.validator import validate as validate_sql
 from querylens.schema.introspect import introspect
 from querylens.schema.models import Schema
 from querylens.token_cap import DailyTokenCap
 
 SESSION_ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
+FRESHNESS_TTL_SECONDS = 300
+FRESHNESS_KEY = "querylens:data_end:{database}"
 log = logging.getLogger("querylens.api")
 
 
@@ -67,6 +72,11 @@ class QueryRequest(BaseModel):
     question: str = Field(min_length=1, max_length=500)
     database_id: str = Field(default="sample", max_length=64)
     session_id: str | None = Field(default=None, pattern=SESSION_ID_PATTERN)
+
+
+class RerunRequest(BaseModel):
+    sql: str = Field(min_length=1, max_length=5000)
+    database_id: str = Field(default="sample", max_length=64)
 
 
 class ExportRequest(BaseModel):
@@ -79,6 +89,13 @@ class JoinOut(BaseModel):
     right: str
     confidence: str
     reason: str
+
+
+class AttemptOut(BaseModel):
+    number: int
+    error_category: str | None
+    tokens: int
+    rule: str | None = None
 
 
 class AnalysisOut(BaseModel):
@@ -107,9 +124,11 @@ class QueryResponse(BaseModel):
     tokens: int
     latency_ms: float
     attempts: int = 1
+    attempt_log: list[AttemptOut] = Field(default_factory=list)
     chart: dict[str, Any] | None = None
     chart_skipped: str | None = None
     analysis: AnalysisOut | None = None
+    data_through: str | None = None
 
 
 def _join_out(check: JoinCheck) -> JoinOut:
@@ -118,7 +137,7 @@ def _join_out(check: JoinCheck) -> JoinOut:
     )
 
 
-def _answer_response(session_id: str, result: Answer) -> QueryResponse:
+def _answer_response(session_id: str, result: Answer, data_through: str | None) -> QueryResponse:
     return QueryResponse(
         session_id=session_id,
         sql=result.sql,
@@ -137,12 +156,24 @@ def _answer_response(session_id: str, result: Answer) -> QueryResponse:
         tokens=result.tokens,
         latency_ms=result.latency_ms,
         attempts=result.attempts,
+        attempt_log=[
+            AttemptOut(
+                number=a.number,
+                error_category=a.error_category,
+                tokens=a.tokens,
+                rule=a.rule,
+            )
+            for a in result.attempt_log
+        ],
         chart=result.chart,
         chart_skipped=result.chart_skipped,
+        data_through=data_through,
     )
 
 
-def _analysis_response(session_id: str, report: AnalysisReport) -> QueryResponse:
+def _analysis_response(
+    session_id: str, report: AnalysisReport, data_through: str | None
+) -> QueryResponse:
     return QueryResponse(
         session_id=session_id,
         sql=report.sql,
@@ -165,6 +196,7 @@ def _analysis_response(session_id: str, report: AnalysisReport) -> QueryResponse
             totals=report.totals,
             anomalies=[dict(a) for a in report.anomalies],
         ),
+        data_through=data_through,
     )
 
 
@@ -242,6 +274,9 @@ def create_app(
         max_size=cfg.db_pool_max,
         timeout_s=cfg.db_pool_timeout_s,
     )
+    checkpoints: CheckpointStore | None = None
+    if cfg.checkpoint_dsn:
+        checkpoints = CheckpointStore(cfg.checkpoint_dsn)
 
     if auth_connect is None:
         dsn_auth = cfg.auth_dsn
@@ -270,6 +305,7 @@ def create_app(
                     schema_loader=schema_loader,
                     cache=make_cache(cfg.redis_url, database_id),
                     registry=registry,
+                    checkpointer=checkpoints.saver if checkpoints else None,
                 )
                 graphs[dsn] = graph
             return graph
@@ -289,11 +325,29 @@ def create_app(
                 status_code=404, detail=f"unknown database_id {database_id!r}"
             ) from None
 
+    def data_through(database_id: str, dsn: str) -> str | None:
+        """Last order date, cached in Redis for a few minutes to avoid a query per question."""
+        key = FRESHNESS_KEY.format(database=database_id)
+        cached = redis_client.get(key)
+        if cached is not None:
+            return cached.decode() if isinstance(cached, bytes) else str(cached)
+        try:
+            end = fetch_data_end(dsn, cfg, registry=registry)
+        except Exception:
+            log.warning("data freshness lookup failed", extra={"stage": "api"})
+            return None
+        if end is None:
+            return None
+        value = end.isoformat()
+        redis_client.set(key, value, ex=FRESHNESS_TTL_SECONDS)
+        return value
+
     def run_analysis_turn(
         conversation: Conversation,
         question: str,
         intent: Intent,
         dsn: str,
+        database_id: str,
     ) -> QueryResponse:
         structure: Schema | None
         try:
@@ -319,14 +373,16 @@ def create_app(
         conversation.record_turn(
             question, report.sql, report.summary, report.columns, len(report.rows)
         )
-        return _analysis_response(conversation.session_id, report)
+        return _analysis_response(conversation.session_id, report, data_through(database_id, dsn))
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         yield
         registry.close()
+        if checkpoints is not None:
+            checkpoints.close()
 
-    app = FastAPI(title="QueryLens", version="0.7.0", lifespan=lifespan)
+    app = FastAPI(title="QueryLens", version="0.8.0", lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(cfg.cors_origins),
@@ -400,6 +456,36 @@ def create_app(
         except Exception:
             log.exception("audit write failed", extra={"stage": "audit"})
 
+    def audit_rerun(
+        *,
+        request_id: str,
+        user_id: Any,
+        req: RerunRequest,
+        outcome: str,
+        started: float,
+        error_category: str | None = None,
+        row_count: int | None = None,
+    ) -> None:
+        """Audit one re-run. Re-runs spend no tokens. Never raises."""
+        record = AuditRecord(
+            request_id=request_id,
+            user_id=user_id,
+            database_id=req.database_id,
+            session_id=None,
+            question=f"[rerun] {req.sql}",
+            sql=req.sql,
+            outcome=outcome,
+            error_category=error_category,
+            validation_rule=None,
+            row_count=row_count,
+            tokens=0,
+            latency_ms=round((time.perf_counter() - started) * 1000, 1),
+        )
+        try:
+            write_audit(auth_connect, record)
+        except Exception:
+            log.exception("audit write failed", extra={"stage": "audit"})
+
     @app.get("/health")
     def health() -> dict[str, str]:
         return {"status": "ok"}
@@ -409,7 +495,19 @@ def create_app(
         started = time.perf_counter()
         request_id = current_request_id() or NO_REQUEST
         auth: AuthContext = current_user(request)
-        dsn = resolve_database(auth.user_id, req.database_id)
+        try:
+            dsn = resolve_database(auth.user_id, req.database_id)
+        except HTTPException:
+            audit(
+                request_id=request_id,
+                user_id=auth.user_id,
+                req=req,
+                session_id=None,
+                outcome="rejected",
+                started=started,
+                error_category="unknown_database",
+            )
+            raise
         log.info("query received", extra={"stage": "api", "category": req.database_id})
 
         conversation = Conversation(graph_for(req.database_id, dsn), sessions, req.session_id)
@@ -438,7 +536,9 @@ def create_app(
             if conversation.pending is None:
                 intent = detect_intent(req.question)
                 if intent.kind != "none":
-                    response = run_analysis_turn(conversation, req.question, intent, dsn)
+                    response = run_analysis_turn(
+                        conversation, req.question, intent, dsn, req.database_id
+                    )
                     token_cap.record(response.tokens)
                     audit(
                         request_id=request_id,
@@ -482,7 +582,64 @@ def create_app(
                     "category": result.error_category,
                 },
             )
-            return _answer_response(session_id, result)
+            return _answer_response(session_id, result, data_through(req.database_id, dsn))
+
+    @app.post("/rerun", response_model=QueryResponse)
+    def rerun(req: RerunRequest, request: Request) -> QueryResponse:
+        """Run SQL the user already saw, through the same validator and executor.
+
+        The model is not called and no tokens are spent. Every run is audited.
+        """
+        started = time.perf_counter()
+        request_id = current_request_id() or NO_REQUEST
+        auth: AuthContext = current_user(request)
+        dsn = resolve_database(auth.user_id, req.database_id)
+        try:
+            validated = validate_sql(req.sql, cfg.policy)
+            result = run_query(dsn, validated, cfg.policy, registry=registry)
+        except ValidationError as exc:
+            audit_rerun(
+                request_id=request_id,
+                user_id=auth.user_id,
+                req=req,
+                outcome="rejected",
+                started=started,
+                error_category="validation",
+            )
+            return _error_response("rerun", exc.message, "validation")
+        except ExecutionError as exc:
+            audit_rerun(
+                request_id=request_id,
+                user_id=auth.user_id,
+                req=req,
+                outcome="error",
+                started=started,
+                error_category=exc.category,
+            )
+            return _error_response("rerun", exc.message, exc.category)
+
+        audit_rerun(
+            request_id=request_id,
+            user_id=auth.user_id,
+            req=req,
+            outcome="answered",
+            started=started,
+            row_count=len(result.rows),
+        )
+        return QueryResponse(
+            session_id="rerun",
+            sql=validated.sql,
+            explanation="Re-run of the SQL shown with the answer.",
+            assumptions=[],
+            columns=list(result.columns),
+            rows=[list(r) for r in result.rows],
+            truncated=result.truncated,
+            error=None,
+            error_category=None,
+            tokens=0,
+            latency_ms=round((time.perf_counter() - started) * 1000, 1),
+            data_through=data_through(req.database_id, dsn),
+        )
 
     @app.post("/export.csv")
     def export_csv(req: ExportRequest, request: Request) -> StreamingResponse:

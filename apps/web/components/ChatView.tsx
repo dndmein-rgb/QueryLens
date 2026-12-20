@@ -7,6 +7,7 @@ import { AssistantCard } from "./AssistantCard";
 import { ClarifyCard } from "./ClarifyCard";
 import { TypingDots } from "./TypingDots";
 
+
 const STARTERS = [
   "How many orders were cancelled in 2025?",
   "What was revenue by month in 2025?",

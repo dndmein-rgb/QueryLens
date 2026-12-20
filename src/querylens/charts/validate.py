@@ -9,6 +9,7 @@ from __future__ import annotations
 import datetime as dt
 from collections.abc import Sequence
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 from typing import Any
 
 from querylens.charts.spec import BarSpec, LineSpec, PieSpec
@@ -44,12 +45,12 @@ def _is_numeric(value: Any) -> bool:
         return True
     if isinstance(value, bool):
         return False
-    if isinstance(value, int | float):
+    if isinstance(value, int | float | Decimal):
         return True
     if isinstance(value, str):
         try:
-            float(value)
-        except ValueError:
+            Decimal(value)
+        except InvalidOperation:
             return False
         return True
     return False

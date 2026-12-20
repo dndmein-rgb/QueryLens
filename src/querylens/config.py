@@ -89,6 +89,7 @@ class Settings:
     db_pool_max: int = 5
     db_pool_timeout_s: float = 5.0
     daily_token_cap: int = 200_000
+    checkpoint_dsn: str = ""
 
 
 def _parse_provider(raw: str) -> Provider:
@@ -156,6 +157,7 @@ def load_settings() -> Settings:
     jwt_secret = os.environ.get("QUERYLENS_JWT_SECRET", "")
     auth_dsn = os.environ.get("QUERYLENS_AUTH_DSN", "")
     cookie_secure = os.environ.get("QUERYLENS_COOKIE_SECURE", "1") != "0"
+    checkpoint_dsn = os.environ.get("QUERYLENS_CHECKPOINT_DSN", "")
 
     return Settings(
         readonly_dsn=ro_dsn,
@@ -181,4 +183,5 @@ def load_settings() -> Settings:
         daily_token_cap=_parse_positive_int(
             "QUERYLENS_DAILY_TOKEN_CAP", os.environ.get("QUERYLENS_DAILY_TOKEN_CAP", "200000")
         ),
+        checkpoint_dsn=checkpoint_dsn,
     )

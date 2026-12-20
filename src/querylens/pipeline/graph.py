@@ -8,6 +8,7 @@ Each stage emits a structured log event and a span, both carrying the request id
 from __future__ import annotations
 
 import logging
+import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date
@@ -67,12 +68,13 @@ class PipelineState(TypedDict, total=False):
 
 @dataclass(frozen=True)
 class AttemptRecord:
-    """One generation attempt, kept for the eval report.
+    """One generation attempt, kept for the eval report and the UI.
 
     Attributes:
         number: 1-based attempt number.
         error_category: Why the attempt failed, or None if it succeeded.
         tokens: Tokens spent on this attempt.
+        rule: The validation rule that rejected the SQL, if any.
     """
 
     number: int
@@ -133,8 +135,14 @@ class PipelineDeps:
 PipelineGraph = CompiledStateGraph[PipelineState, None, PipelineState, PipelineState]
 
 
-def build_graph(deps: PipelineDeps) -> PipelineGraph:
-    """Construct and compile the pipeline with a bounded correction loop."""
+def build_graph(deps: PipelineDeps, checkpointer: Any | None = None) -> PipelineGraph:
+    """Construct and compile the pipeline with a bounded correction loop.
+
+    Args:
+        deps: Collaborators the nodes need.
+        checkpointer: Optional LangGraph saver. When given, a run can resume
+            after a restart using the same thread id.
+    """
 
     def load_schema(state: PipelineState) -> dict[str, Any]:
         try:
@@ -486,7 +494,7 @@ def build_graph(deps: PipelineDeps) -> PipelineGraph:
     graph.add_edge("retry", "generate")
     graph.add_edge("format", END)
 
-    return graph.compile()
+    return graph.compile(checkpointer=checkpointer)
 
 
 def _failed_attempt(
@@ -568,6 +576,7 @@ def answer(
     today: date | None = None,
     clarifications: Sequence[str] = (),
     history: Sequence[Turn] = (),
+    session_id: str | None = None,
 ) -> Answer:
     """Answer one question end to end, including any correction attempts.
 
@@ -577,12 +586,20 @@ def answer(
         today: Reference date. Defaults to the real date.
         clarifications: The user's earlier answers in this session, passed to the model.
         history: Prior turns in this session, oldest first.
+        session_id: The conversation session. Combined with a fresh suffix so each
+            question runs on its own checkpoint thread. When None, a standalone
+            thread id is used.
 
     Returns:
         An `Answer`. It may be a result, an error, or a clarifying question.
     """
     if not question.strip():
         raise ValueError("Question cannot be empty")
+
+    # One thread per question, so checkpoints never mix across questions.
+    # Conversation memory lives in the session store, not in the checkpoints.
+    thread_id = f"{session_id or 'standalone'}:{uuid.uuid4().hex}"
+
     started = perf_counter()
     with tracer().start_as_current_span("pipeline.answer") as span:
         state = graph.invoke(
@@ -591,7 +608,8 @@ def answer(
                 "today": today or date.today(),
                 "clarifications": list(clarifications),
                 "history": list(history),
-            }
+            },
+            config={"configurable": {"thread_id": thread_id}},
         )
         elapsed_ms = round((perf_counter() - started) * 1000, 1)
         final = replace(state["answer"], latency_ms=elapsed_ms)
@@ -599,6 +617,7 @@ def answer(
         span.set_attribute("answer.attempts", final.attempts)
         span.set_attribute("answer.tokens", final.tokens)
         span.set_attribute("answer.latency_ms", elapsed_ms)
+        span.set_attribute("answer.thread_id", thread_id)
 
     log_event(
         log,

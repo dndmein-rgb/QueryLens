@@ -25,6 +25,7 @@ dependencies = [
     "opentelemetry-sdk>=1.46.1",
     "opentelemetry-exporter-otlp-proto-http>=1.46.1",
     "python-dotenv>=1.2.4",
+    "langgraph-checkpoint-postgres>=3.3.0",
 ]
 
 [dependency-groups]

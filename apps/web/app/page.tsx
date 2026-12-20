@@ -5,18 +5,17 @@ import { motion } from "motion/react";
 import { LogOut, RotateCcw, Sparkles } from "lucide-react";
 import { Aurora } from "@/components/Aurora";
 import { AuthScreen } from "@/components/AuthScreen";
-import { ChatView } from "@/components/ChatView";
-import { Composer } from "@/components/Composer";
+import { ChatPanel } from "@/components/ChatPanel";
 import { DatabasePicker } from "@/components/DatabasePicker";
-import { StatStrip } from "@/components/StatStrip";
 import { AuthProvider, useAuth } from "@/lib/auth";
 import { configureApiAuth } from "@/lib/api";
-import { useChat } from "@/lib/useChat";
+import { clearChat } from "@/lib/useChat";
 
 function AppShell() {
   const { user, ready, logout, accessToken, refreshAccess } = useAuth();
   const [databaseId, setDatabaseId] = useState("sample");
-  const chat = useChat(databaseId);
+  const [chatKey, setChatKey] = useState(0);
+  const [dataThrough, setDataThrough] = useState<string | null>(null);
 
   useEffect(() => {
     configureApiAuth(
@@ -58,6 +57,7 @@ function AppShell() {
             <div>
               <h1 className="shimmer-text text-lg font-semibold tracking-tight">QueryLens</h1>
               <p className="text-xs text-muted">{user.email}</p>
+              <p className="text-xs text-muted">Data through {dataThrough ?? "unknown"}</p>
             </div>
           </div>
 
@@ -65,7 +65,10 @@ function AppShell() {
             <DatabasePicker value={databaseId} onChange={setDatabaseId} />
             <button
               type="button"
-              onClick={chat.reset}
+              onClick={() => {
+                clearChat(user.user_id);
+                setChatKey((k) => k + 1);
+              }}
               className="inline-flex items-center gap-1.5 rounded-full border border-white/10 px-3 py-1 text-xs text-muted transition hover:border-violet-400/50 hover:text-ink"
             >
               <RotateCcw size={12} />
@@ -73,7 +76,10 @@ function AppShell() {
             </button>
             <button
               type="button"
-              onClick={() => void logout()}
+              onClick={() => {
+                clearChat(user.user_id);
+                void logout();
+              }}
               className="inline-flex items-center gap-1.5 rounded-full border border-white/10 px-3 py-1 text-xs text-muted transition hover:border-rose-400/40 hover:text-rose-200"
             >
               <LogOut size={12} />
@@ -82,9 +88,12 @@ function AppShell() {
           </div>
         </header>
 
-        <StatStrip messages={chat.messages} />
-        <ChatView messages={chat.messages} busy={chat.busy} onSend={chat.send} />
-        <Composer mode={chat.mode} busy={chat.busy} onSend={chat.send} />
+        <ChatPanel
+          key={`${user.user_id}-${chatKey}`}
+          userId={user.user_id}
+          databaseId={databaseId}
+          onDataThrough={setDataThrough}
+        />
       </main>
     </div>
   );

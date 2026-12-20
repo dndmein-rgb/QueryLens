@@ -84,23 +84,13 @@ def make_graph(
     retry: RetryPolicy | None = None,
     structure_loader: Callable[[], Schema] | None = None,
     registry: PoolRegistry | None = None,
+    checkpointer: Any | None = None,
 ) -> PipelineGraph:
     """Build a ready-to-use pipeline for one database.
 
     Args:
-        dsn: Read-only connection string for the target database.
-        llm: Any object satisfying the `LLM` protocol.
-        policy: Safety limits. Defaults to `Policy()`.
-        sample_allowlist: Columns that may be sampled into the prompt.
-        schema_loader: Overrides text schema loading. Tests use this.
-        cache: Optional cache for rendered schema text.
-        retry: Correction-loop limits. Defaults to `RetryPolicy()`.
-        structure_loader: Overrides structured schema loading.
-        registry: Pool registry for introspection and execution. When None,
-            direct connections are used.
-
-    Returns:
-        A compiled LangGraph pipeline.
+        checkpointer: A LangGraph saver, typically ``CheckpointStore.saver``.
+            None runs without checkpointing.
     """
     loader = schema_loader or make_schema_loader(dsn, sample_allowlist, cache, registry)
     structure = structure_loader
@@ -115,4 +105,4 @@ def make_graph(
         retry=retry or RetryPolicy(),
         registry=registry,
     )
-    return build_graph(deps)
+    return build_graph(deps, checkpointer=checkpointer)

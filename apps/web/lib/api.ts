@@ -67,18 +67,15 @@ async function authFetch(path: string, init: RequestInit = {}, retry = true): Pr
 }
 
 export async function ask(input: AskInput, signal?: AbortSignal): Promise<QueryResponse> {
-  const res = await authFetch(
-    "/query",
-    {
-      method: "POST",
-      body: JSON.stringify({
-        question: input.question,
-        database_id: input.databaseId ?? "sample",
-        session_id: input.sessionId ?? null,
-      }),
-      signal,
-    },
-  );
+  const res = await authFetch("/query", {
+    method: "POST",
+    body: JSON.stringify({
+      question: input.question,
+      database_id: input.databaseId ?? "sample",
+      session_id: input.sessionId ?? null,
+    }),
+    signal,
+  });
 
   if (!res.ok) throw new ApiError(res.status, await errorDetail(res));
 
@@ -86,6 +83,18 @@ export async function ask(input: AskInput, signal?: AbortSignal): Promise<QueryR
   if (!parsed.success) {
     throw new ApiError(502, "The API response did not match the expected contract.");
   }
+  return parsed.data;
+}
+
+export async function rerunSql(sql: string, databaseId = "sample"): Promise<QueryResponse> {
+  const res = await authFetch("/rerun", {
+    method: "POST",
+    body: JSON.stringify({ sql, database_id: databaseId }),
+  });
+  if (!res.ok) throw new ApiError(res.status, await errorDetail(res));
+
+  const parsed = QueryResponseSchema.safeParse(await res.json());
+  if (!parsed.success) throw new ApiError(502, "Unexpected response shape.");
   return parsed.data;
 }
 
